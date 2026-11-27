@@ -11,6 +11,7 @@ import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openArchive } from "../src/db.ts";
 import { runImport } from "../src/imports.ts";
+import { fitCrc, stravaAppFit } from "../src/gpx-fit.ts";
 import { LOG_FILE, runUpload, uploadedBefore, uploadPlan } from "../src/intervals-upload.ts";
 import { runSync } from "../src/sync.ts";
 import { GPX, gz, makeFit, makeStravaExport, makeZip, stravaDateRu } from "./export-kit.ts";
@@ -29,6 +30,52 @@ afterEach(() => {
 const NO_TRACK_GPX = (time: string) =>
 	`<?xml version="1.0" encoding="UTF-8"?>\n<gpx creator="StravaGPX" version="1.1" xmlns="http://www.topografix.com/GPX/1/1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd">\n <metadata>\n  <time>${time}</time>\n </metadata>\n</gpx>\n`;
 
+/** A GPX as the Strava app exports it: one segment, no pause marks. Points are [lat, lon, ISO time]. */
+const APP_GPX = (points: [number, number, string][], creator = "StravaGPX") =>
+	`<?xml version="1.0" encoding="UTF-8"?>\n<gpx creator="${creator}" version="1.1" xmlns="http://www.topografix.com/GPX/1/1">\n <trk>\n  <name>Ride</name>\n  <trkseg>\n${points.map(([lat, lon, t]) => `   <trkpt lat="${lat}" lon="${lon}">\n    <ele>450.0</ele>\n    <time>${t}</time>\n   </trkpt>\n`).join("")}  </trkseg>\n </trk>\n</gpx>\n`;
+/** Ridden 111 m, paused for an hour while carried 5.4 km north, ridden 111 m more: Strava counts 222 m. */
+const PAUSED: [number, number, string][] = [
+	[41.3, 69.2, "2022-03-05T05:00:00Z"],
+	[41.301, 69.2, "2022-03-05T05:00:20Z"],
+	[41.35, 69.2, "2022-03-05T06:00:00Z"],
+	[41.351, 69.2, "2022-03-05T06:00:20Z"],
+];
+
+/** Reads back what src/gpx-fit.ts writes: records, timer events and the session. */
+function readFit(b: Buffer) {
+	const defs = new Map<number, { global: number; fields: [number, number][] }>();
+	const records: { time: number; lat: number; distance: number; altitude: number }[] = [];
+	const events: string[] = [];
+	let session = { elapsed: 0, timer: 0, distance: 0, sport: -1 };
+	let p = b[0]!;
+	const end = p + b.readUInt32LE(4);
+	while (p < end) {
+		const h = b[p++]!;
+		if (h & 0x40) {
+			const global = b.readUInt16LE(p + 2);
+			const n = b[p + 4]!;
+			p += 5;
+			const fields: [number, number][] = [];
+			for (let i = 0; i < n; i++, p += 3) fields.push([b[p]!, b[p + 1]!]);
+			defs.set(h & 15, { global, fields });
+			continue;
+		}
+		const d = defs.get(h & 15)!;
+		const v: Record<number, number> = {};
+		for (const [num, size] of d.fields) {
+			v[num] = size === 1 ? b[p]! : size === 2 ? b.readUInt16LE(p) : d.global === 20 && (num === 0 || num === 1) ? b.readInt32LE(p) : b.readUInt32LE(p);
+			p += size;
+		}
+		if (d.global === 20) records.push({ time: v[253]! + 631065600, lat: (v[0]! * 180) / 2 ** 31, distance: v[5]! / 100, altitude: v[2]! / 5 - 500 });
+		if (d.global === 21) events.push(v[1] === 0 ? "start" : "stop");
+		if (d.global === 18) session = { elapsed: v[7]! / 1000, timer: v[8]! / 1000, distance: v[9]! / 100, sport: v[5]! };
+	}
+	return { records, events, session };
+}
+
+/** A pool swim from a watch: track points with a time and no position. intervals.icu: "No points found". */
+const POOL_GPX = `<?xml version="1.0" encoding="UTF-8"?>\n<gpx creator="Another Watch" version="1.1"><trk><trkseg><trkpt><time>2023-04-02T06:00:00Z</time></trkpt><trkpt><time>2023-04-02T06:00:01Z</time></trkpt></trkseg></trk></gpx>\n`;
+
 /** A Garmin download: a zip holding the activity's FIT. */
 const garminFile = (id: number) => makeZip({ [`${id}_ACTIVITY.fit`]: makeFit(4, Date.parse("2026-11-01T00:00:00Z"), id) });
 
@@ -37,9 +84,10 @@ const garminFile = (id: number) => makeZip({ [`${id}_ACTIVITY.fit`]: makeFit(4, 
  * manual hike (no file), and an activity gone from Garmin; and a Strava export with a ride (GPX), a
  * strength session (GPX in gzip), a run (FIT), a yoga session, one Strava activity that is a Garmin
  * activity too, and one without a file. With `noTrack`, two more Strava sessions whose GPX holds no
- * track point (one in gzip), the way Strava exports a session recorded without GPS.
+ * track point (one in gzip), the way Strava exports a session recorded without GPS. With `paused`, a
+ * ride from the Strava app whose file crosses a pause in a straight line (PAUSED).
  */
-async function bench(o: { noTrack?: boolean } = {}) {
+async function bench(o: { noTrack?: boolean; paused?: boolean } = {}) {
 	const base = mkdtempSync(join(tmpdir(), "garmin-archive-icu-"));
 	cleanups.push(() => rmSync(base, { recursive: true, force: true }));
 	const dataDir = join(base, "data");
@@ -78,8 +126,10 @@ async function bench(o: { noTrack?: boolean } = {}) {
 				? [
 						{ id: 9007, date: stravaDateRu("2023-02-15T02:41:37Z"), name: "Утренняя тренировка", type: "Силовая тренировка", file: "activities/9007.gpx" },
 						{ id: 9008, date: stravaDateRu("2023-03-30T03:00:00Z"), name: "Йога без трека", type: "Йога", file: "activities/9008.gpx.gz" },
+						{ id: 9010, date: stravaDateRu("2023-04-02T06:00:00Z"), name: "Бассейн", type: "Плавание", file: "activities/9010.gpx" },
 					]
 				: []),
+			...(o.paused ? [{ id: 9009, date: stravaDateRu("2022-03-05T05:00:00Z"), name: "Заезд с паузой", type: "Велосипед", file: "activities/9009.gpx", distanceMeters: 222, description: "Восстановительный, \"с остановкой\"\nу моста" }] : []),
 		],
 		{
 			"activities/9001.gpx": GPX("2021-04-24T08:25:00Z"),
@@ -87,7 +137,8 @@ async function bench(o: { noTrack?: boolean } = {}) {
 			"activities/9003.fit": makeFit(4, Date.parse("2021-07-26T01:00:00Z"), 9003),
 			"activities/9004.gpx": GPX("2021-05-24T02:00:00Z"),
 			"activities/9005.gpx": GPX("2021-06-01T02:00:00Z"),
-			...(o.noTrack ? { "activities/9007.gpx": NO_TRACK_GPX("2023-02-15T02:41:37Z"), "activities/9008.gpx.gz": gz(NO_TRACK_GPX("2023-03-30T03:00:00Z")) } : {}),
+			...(o.paused ? { "activities/9009.gpx": APP_GPX(PAUSED) } : {}),
+			...(o.noTrack ? { "activities/9007.gpx": NO_TRACK_GPX("2023-02-15T02:41:37Z"), "activities/9008.gpx.gz": gz(NO_TRACK_GPX("2023-03-30T03:00:00Z")), "activities/9010.gpx": POOL_GPX } : {}),
 		},
 	);
 	const file = join(base, "export_1.zip");
@@ -310,14 +361,48 @@ describe("uploading to intervals.icu", () => {
 
 	it("a GPX with no track point is passed over and nothing is sent for it: intervals.icu refuses those (No tracks found)", async () => {
 		const t = await bench({ noTrack: true });
-		assert.ok(["strava:9007", "strava:9008"].every((k) => uploadPlan(t.db, t.dataDir).some((i) => i.key === k)), "the plan has them; the file is what leaves them out");
+		assert.ok(["strava:9007", "strava:9008", "strava:9010"].every((k) => uploadPlan(t.db, t.dataDir).some((i) => i.key === k)), "the plan has them; the file is what leaves them out");
 		const dry = await run(t, icu());
-		assert.deepEqual([dry.skipped.noTrack, dry.todo.some((i) => i.key === "strava:9007" || i.key === "strava:9008")], [2, false]);
+		assert.deepEqual([dry.skipped.noTrack, dry.todo.some((i) => ["strava:9007", "strava:9008", "strava:9010"].includes(i.key))], [3, false]);
 		const net = icu();
 		const s = await run(t, net, { go: true });
-		assert.deepEqual([s.skipped.noTrack, s.uploaded, s.failed], [2, 8, 0]);
-		assert.ok(!net.posts().some((c) => c.query.external_id === "strava:9007" || c.query.external_id === "strava:9008"));
+		assert.deepEqual([s.skipped.noTrack, s.uploaded, s.failed], [3, 8, 0]);
+		assert.ok(!net.posts().some((c) => ["strava:9007", "strava:9008", "strava:9010"].includes(c.query.external_id!)));
 		assert.ok(!logLines(t).some((r) => r.key === "strava:9007" || r.key === "strava:9008"), "not logged, so a later run looks at the file again");
+	});
+
+	it("a GPX from the Strava app that crosses a pause goes as a FIT whose distance leaves the pause out", async () => {
+		const made = stravaAppFit(APP_GPX(PAUSED), 222, 2)!;
+		assert.equal(made.pauses, 1);
+		const fit = readFit(made.fit);
+		assert.equal(fitCrc(made.fit), 0, "the checksum over the whole file comes out zero, as FIT requires");
+		assert.equal(fitCrc(made.fit.subarray(0, 12)), made.fit.readUInt16LE(12), "and the header has its own");
+		assert.deepEqual(fit.records.map((r) => Math.round(r.distance)), [0, 111, 111, 222], "the hour-long step adds nothing");
+		assert.deepEqual(fit.records.map((r) => r.time), [0, 20, 3600, 3620].map((s) => Date.parse(PAUSED[0]![2]) / 1000 + s));
+		assert.deepEqual(fit.records[2]!.lat.toFixed(5), "41.35000");
+		assert.deepEqual(fit.events, ["start", "stop", "start", "stop"], "the timer stops for the pause");
+		assert.deepEqual([fit.session.elapsed, fit.session.timer, Math.round(fit.session.distance), fit.session.sport], [3620, 40, 222, 2]);
+		assert.equal(fit.records[0]!.altitude, 450);
+
+		assert.equal(stravaAppFit(APP_GPX(PAUSED), 5670, 2), undefined, "Strava counted the step (GPS lost while recording): the GPX goes as it is");
+		assert.equal(stravaAppFit(APP_GPX(PAUSED), 5560, 2), undefined, "within 200 m of Strava's distance: as it is");
+		assert.equal(stravaAppFit(APP_GPX(PAUSED, "Another Watch"), 222, 2), undefined, "only files the Strava app wrote");
+		assert.equal(stravaAppFit(APP_GPX(PAUSED), 0, 2), undefined, "no distance from Strava: nothing to go by");
+		const spike = APP_GPX([PAUSED[0]!, PAUSED[1]!, [41.35, 69.2, "2022-03-05T05:00:40Z"], [41.351, 69.2, "2022-03-05T05:01:00Z"]]);
+		assert.equal(stravaAppFit(spike, 222, 2), undefined, "a jump with no time gap (a GPS spike) is not a pause");
+
+		const t = await bench({ paused: true });
+		const item = uploadPlan(t.db, t.dataDir).find((i) => i.key === "strava:9009")!;
+		assert.equal(item.read().toString("utf8"), APP_GPX(PAUSED), "the archive's file is untouched");
+		assert.deepEqual([item.payload().fileName, item.payload().pauses], ["9009.fit", 1]);
+		assert.ok(item.payload().bytes.equals(made.fit));
+		const net = icu();
+		await run(t, net, { go: true, keys: ["strava:9009", "strava:9001"] });
+		assert.deepEqual(net.posts().map((c) => [c.query.external_id, c.file!.name, c.query.description ?? null]), [
+			["strava:9001", "9001.gpx", null],
+			["strava:9009", "9009.fit", 'Восстановительный, "с остановкой"\nу моста'],
+		], "the description goes as it was written in Strava, and only when there is one");
+		assert.deepEqual(logLines(t).map((r) => [r.key, r.sent_as ?? null, r.pauses ?? null]), [["strava:9001", null, null], ["strava:9009", "9009.fit", 1]]);
 	});
 
 	it("--except leaves an item out for good: with go it is logged as left out, and later runs pass it over unasked", async () => {

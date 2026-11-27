@@ -434,7 +434,9 @@ async function uploadIntervals(flags: Record<string, string>, dataDir: string): 
 			console.log(`passed over: ${s.skipped.logged} uploaded before (log), ${s.skipped.present} already in intervals.icu, ${s.skipped.excluded} left out by --skip/--source/--keys, ${s.skipped.leftOut} left out for good (--except), ${s.skipped.noTrack} with no track in the file`);
 			console.log(`${go ? "sent" : "to send"}: ${shown.length}${shown.length < todo.length ? ` of ${todo.length}` : ""} (garmin ${count("garmin")}, strava ${count("strava")})${shown.length ? `, from ${shown[0]!.start.slice(0, 10)} to ${shown.at(-1)!.start.slice(0, 10)}` : ""}`);
 			if (!go) {
-				for (const i of todo.slice(0, 5)) console.log(oneLine(`  ${i.start} ${i.key} ${i.sourceType}${i.icuType ? ` -> ${i.icuType}` : ""} "${i.name}" ${i.fileName}`));
+				const asFit = todo.filter((i) => i.payload().pauses).length;
+				if (asFit) console.log(`  ${asFit} GPX files from the Strava app go as FIT with their pauses cut`);
+				for (const i of todo.slice(0, 5)) console.log(oneLine(`  ${i.start} ${i.key} ${i.sourceType}${i.icuType ? ` -> ${i.icuType}` : ""} "${i.name}" ${i.payload().fileName}`));
 				if (todo.length > 5) console.log(`  ... and ${todo.length - 5} more`);
 				console.log("nothing was sent; add --go to upload");
 				return 0;

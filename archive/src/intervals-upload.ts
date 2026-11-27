@@ -12,10 +12,12 @@
 // the first real upload). Strava's export has such files for sessions recorded without GPS, a
 // strength session say: they hold the start time and nothing else. And so is what the owner left out
 // for good with --except (a "left out" line in the log): one of two Strava records of one ride.
+// A GPX the Strava app wrote that crosses pauses goes as a FIT with the pauses cut (src/gpx-fit.ts).
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { gunzipSync } from "node:zlib";
+import { FIT_SPORT, stravaAppFit } from "./gpx-fit.ts";
 import { readZip } from "./zip.ts";
 
 const BASE = "https://intervals.icu/api/v1";
@@ -35,9 +37,14 @@ export interface UploadItem {
 	sourceType: string;
 	group: Group;
 	name: string;
+	/** Sent as the description: what the owner wrote in Strava (activities.csv, column 4). Garmin's list has none. */
+	description?: string;
 	/** The name the file is sent under: its extension tells intervals.icu the format. */
 	fileName: string;
+	/** The file as the archive has it. */
 	read(): Buffer;
+	/** What is sent: the file, or for a GPX the Strava app wrote that crosses pauses, a FIT made from it (src/gpx-fit.ts). */
+	payload(): { bytes: Buffer; fileName: string; pauses?: number };
 	/** The intervals.icu type to set after the upload: for Strava the type the owner gave there, for Garmin's meditation "Other". */
 	icuType?: string;
 }
@@ -93,13 +100,20 @@ export function uploadPlan(db: DatabaseSync, dataDir: string): UploadItem[] {
 				if (fits.length !== 1) throw new Error(`${g.file} holds ${fits.length} FIT files, not one`);
 				return fits[0]!.read();
 			},
+			payload() {
+				return { bytes: this.read(), fileName: this.fileName };
+			},
 		});
 	}
 
 	const kept = db.prepare("SELECT file_name FROM import_run WHERE source = 'strava_export' AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").get() as { file_name: string } | undefined;
 	const strava = db
-		.prepare("SELECT strava_id AS id, type, name, start_local AS start, file_path AS file FROM strava_activity WHERE garmin_activity_id IS NULL AND file_path IS NOT NULL")
-		.all() as { id: number; type: string; name: string | null; start: string; file: string }[];
+		.prepare(
+			`SELECT strava_id AS id, type, name, start_local AS start, file_path AS file, json_extract(row_json, '$[17]') AS distance,
+			        json_extract(row_json, '$[4]') AS description
+			 FROM strava_activity WHERE garmin_activity_id IS NULL AND file_path IS NOT NULL`,
+		)
+		.all() as { id: number; type: string; name: string | null; start: string; file: string; distance: string | null; description: string | null }[];
 	if (strava.length && !kept) throw new Error("the Strava export this archive imported is not in data/export");
 	let entries: Map<string, ReturnType<typeof readZip>[number]> | undefined;
 	const entry = (name: string) => {
@@ -117,20 +131,30 @@ export function uploadPlan(db: DatabaseSync, dataDir: string): UploadItem[] {
 			sourceType: s.type,
 			group: groupOfStrava(s.type),
 			name: (s.name ?? "").trim(),
+			description: (s.description ?? "").trim() || undefined,
 			fileName: basename(s.file),
 			read: () => entry(s.file).read(),
+			payload() {
+				const bytes = this.read();
+				const fit = /\.gpx$/i.test(s.file) ? stravaAppFit(bytes.toString("utf8"), Number(s.distance), FIT_SPORT[STRAVA_TYPES[s.type] ?? ""] ?? 0) : undefined;
+				return fit ? { bytes: fit.fit, fileName: `${basename(s.file).replace(/\.gpx$/i, "")}.fit`, pauses: fit.pauses } : { bytes, fileName: this.fileName };
+			},
 			icuType: STRAVA_TYPES[s.type],
 		});
 	}
 	return items.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : a.key < b.key ? -1 : 1));
 }
 
-/** A GPX without a single track point, which intervals.icu cannot read. A file that cannot be read here is left to the upload to report. */
+/**
+ * A GPX without a single track point that has a position, which intervals.icu cannot read: "No tracks
+ * found" for a file with none, "No points found" for a pool swim whose points have only a time. A file
+ * that cannot be read here is left to the upload to report.
+ */
 function hasNoTrack(item: UploadItem): boolean {
 	if (!/\.gpx(\.gz)?$/i.test(item.fileName)) return false;
 	try {
 		const bytes = item.read();
-		return !/<trkpt[\s>]/.test((/\.gz$/i.test(item.fileName) ? gunzipSync(bytes) : bytes).toString("utf8"));
+		return !/<trkpt\b[^>]*\blat="/.test((/\.gz$/i.test(item.fileName) ? gunzipSync(bytes) : bytes).toString("utf8"));
 	} catch {
 		return false;
 	}
@@ -281,10 +305,12 @@ export async function runUpload(o: UploadOptions): Promise<UploadSummary> {
 			break;
 		}
 		summary.sent++;
+		const sent = item.payload();
 		const form = new FormData();
-		form.set("file", new Blob([new Uint8Array(item.read())]), item.fileName);
+		form.set("file", new Blob([new Uint8Array(sent.bytes)]), sent.fileName);
 		const query: Record<string, string> = { external_id: item.externalId };
 		if (item.name) query.name = item.name;
+		if (item.description) query.description = item.description;
 		let up: Response;
 		try {
 			up = await call("POST", `/athlete/${athlete}/activities`, { query, body: form });
@@ -320,6 +346,7 @@ export async function runUpload(o: UploadOptions): Promise<UploadSummary> {
 		const fresh = up.status === 201;
 		if (fresh) summary.uploaded++;
 		else summary.duplicates++;
+		const asFit = sent.pauses ? { sent_as: sent.fileName, pauses: sent.pauses } : {};
 		// Strava's type is the one the owner chose; a GPX may say little more than "cycling".
 		let typeSet: string | undefined;
 		if (fresh && item.icuType && ids.length === 1) {
@@ -332,7 +359,7 @@ export async function runUpload(o: UploadOptions): Promise<UploadSummary> {
 				} else log(`${item.key}: the type ${item.icuType} was not set (HTTP ${put.status})`);
 			} catch (err) {
 				if (err instanceof IcuStop) {
-					note({ key: item.key, start: item.start, status: "new", http: up.status, icu_ids: ids });
+					note({ key: item.key, start: item.start, status: "new", http: up.status, icu_ids: ids, ...asFit });
 					summary.typesMissed++;
 					summary.stoppedBy = err.message;
 					break;
@@ -341,8 +368,8 @@ export async function runUpload(o: UploadOptions): Promise<UploadSummary> {
 			}
 		}
 		if (fresh && item.icuType && !typeSet) summary.typesMissed++;
-		note({ key: item.key, start: item.start, status: fresh ? "new" : "dup", http: up.status, icu_ids: ids, ...(typeSet ? { type: typeSet } : {}) });
-		log(`${item.key} ${item.start} ${item.sourceType}: ${fresh ? `made ${ids.join(", ")}` : "intervals.icu had this file already"}${typeSet ? `, type ${typeSet}` : ""}`);
+		note({ key: item.key, start: item.start, status: fresh ? "new" : "dup", http: up.status, icu_ids: ids, ...(typeSet ? { type: typeSet } : {}), ...asFit });
+		log(`${item.key} ${item.start} ${item.sourceType}: ${fresh ? `made ${ids.join(", ")}` : "intervals.icu had this file already"}${typeSet ? `, type ${typeSet}` : ""}${sent.pauses ? `, sent as FIT with ${sent.pauses} pauses cut` : ""}`);
 	}
 	return summary;
 }

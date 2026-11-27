@@ -147,6 +147,7 @@ export interface StravaRow {
 	date: string;
 	name?: string;
 	type?: string;
+	description?: string;
 	/** Path inside the archive, e.g. "activities/1.gpx". Empty for an activity without a file. */
 	file?: string;
 	elapsedSeconds?: number;
@@ -173,6 +174,7 @@ export function stravaCsv(rows: StravaRow[], header: string[] = STRAVA_HEADER_RU
 		set(1, r.date);
 		set(2, r.name ?? "Утренний заезд");
 		set(3, r.type ?? "Велосипед");
+	set(4, r.description);
 		set(5, r.elapsedSeconds ?? 3600);
 		// The short distance column is in kilometres with a decimal comma; the long one in metres.
 		set(6, ((r.distanceMeters ?? 25_000) / 1000).toFixed(2).replace(".", ","));
