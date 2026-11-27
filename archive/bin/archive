@@ -1,0 +1,29 @@
+#!/bin/sh
+# One entry point for working with the archive by hand:
+#   bin/archive status
+#   bin/archive schema
+#   bin/archive query "SELECT ..."
+#   bin/archive sync --budget 950     (in the foreground, output on the terminal)
+#   bin/archive backup /Volumes/Disk/garmin-archive   (the copy on another disk; the folder once)
+#   bin/archive test
+# It finds a Node new enough and, for sync and upload-intervals, takes the keys from the project's .env.
+# The daily job uses bin/sync.sh instead, which also logs and notifies.
+set -u
+umask 077
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
+. "$ROOT/bin/find-node.sh"
+if [ -z "$NODE" ]; then
+	echo "No Node 24 or newer found (looked in ~/.nvm, /opt/homebrew, /usr/local)." >&2
+	exit 3
+fi
+case "${1:-}" in
+	sync | upload-intervals)
+		exec "$NODE" --env-file="$ROOT/../.env" --experimental-strip-types --no-warnings "$ROOT/src/cli.ts" "$@"
+		;;
+	test)
+		cd "$ROOT" && exec "$NODE" --experimental-strip-types --no-warnings --test test/*.test.ts
+		;;
+	*)
+		exec "$NODE" --experimental-strip-types --no-warnings "$ROOT/src/cli.ts" "$@"
+		;;
+esac

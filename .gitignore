@@ -1,0 +1,12 @@
+# Keys live only in .env, never in git.
+.env*
+# The archive itself: database, activity files, account exports, logs. Personal data.
+archive/data/
+# Clones of other people's projects. Our change to garmin-mcp is patches/garmin-mcp-intervals-write.patch.
+garmin-mcp/
+ref-garmin-claude-mcp/
+# Own notes and the installed copy of the daily job, with personal paths and details.
+NOTES.md
+archive/launchd/local.*.plist
+.DS_Store
+node_modules/

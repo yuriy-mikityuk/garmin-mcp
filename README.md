@@ -1,0 +1,63 @@
+# Garmin: свой архив данных и тренировки на часы через intervals.icu
+
+Здесь две вещи для работы со своими данными Garmin из Claude, обе бесплатные.
+
+`archive/` это локальный архив в SQLite. В нём основное из официального Garmin Personal API (дневные сводки, сон, HRV, VO2 max, Body Battery, пульс, SpO2, активности с исходными файлами) и экспорты аккаунтов Garmin и Strava. Ещё он умеет делать копию на другой диск и заливать историю тренировок в intervals.icu. Работает на Node 24 без npm-зависимостей. Проверялся на macOS.
+
+`patches/garmin-mcp-intervals-write.patch` это патч к [colincooperio/garmin-mcp](https://github.com/colincooperio/garmin-mcp) 1.5.0. Garmin Personal API только читает, поэтому плановая тренировка попадает на часы через календарь intervals.icu, а он отправляет её в Garmin Connect. Патч добавляет серверу четыре инструмента: список, создание, изменение и удаление плановых тренировок.
+
+## Архив
+
+Нужны Node 24 или новее и ключ Garmin Personal API (https://connect.garmin.com/app/settings/personalApiToken). `bin/archive` ищет Node в `~/.nvm`, `/opt/homebrew` и `/usr/local`, а не в PATH. Ключи лежат в `.env` в корне репозитория, рядом с `archive/`. Два ключа intervals.icu нужны только для `upload-intervals`, номер спортсмена есть в адресе профиля:
+
+```sh
+GARMIN_API_KEY=...
+INTERVALS_API_KEY=...
+INTERVALS_ATHLETE_ID=i123456
+```
+
+Команды, из папки `archive/`:
+
+```sh
+bin/archive sync                     # синхронизация, до 400 запросов за запуск, дальше продолжит с того же места
+bin/archive sync --budget 950        # побольше за раз, для первой загрузки длинной истории
+bin/archive status                   # что есть, чего не хватает, последние запуски
+bin/archive schema                   # представления и их колонки
+bin/archive query "SELECT ..."       # только читающие запросы
+bin/archive import export.zip        # экспорт аккаунта Garmin или Strava
+bin/archive backup /Volumes/Disk/garmin-archive   # копия на другой диск, папка задаётся один раз
+bin/archive upload-intervals         # показывает, что уйдёт в intervals.icu; с --go отправляет
+bin/archive test
+```
+
+Отдельного MCP-сервера у архива нет: Claude Code спрашивает его через `bin/archive query`. База, файлы активностей и экспорты лежат в `archive/data/`, папка закрыта для других пользователей. Ни данные, ни ключи в git не попадают, см. `.gitignore`. Экспорты аккаунтов заказываются на сайтах: у Garmin это Export Your Data в настройках аккаунта, у Strava Download your account.
+
+Ежедневный запуск на macOS: шаблон `archive/launchd/garmin-archive.plist.template`, команды установки и снятия написаны в нём. После синхронизации он сам обновляет копию на другом диске, если она настроена.
+
+`upload-intervals` отправляет исходные файлы: FIT каждой активности Garmin и файл каждой тренировки, которая есть только в Strava. Каждая загрузка пишется в журнал, поэтому повторный запуск пропускает отправленное раньше и то, что в intervals.icu уже есть. Даже без `--go` команда спрашивает у intervals.icu список активностей, так что ключи нужны и для неё. Перед первой загрузкой стоит прочитать начало `archive/src/intervals-upload.ts`. Одно ограничение: GPX из приложения Strava не отмечают паузы, и intervals.icu прибавляет к дистанции прямую через паузу.
+
+## Патч к garmin-mcp
+
+Из корня репозитория:
+
+```sh
+git clone https://github.com/colincooperio/garmin-mcp
+cd garmin-mcp
+git checkout ed954bfb5f059ad8b84a78daba1f8baebbcd471d
+git am ../patches/garmin-mcp-intervals-write.patch
+npm ci --ignore-scripts
+```
+
+Готовые сборки автора (`garmin-mcp.mcpb`, `npx garmin-mcp@latest`) патча не содержат, поэтому сервер запускается из этого клона. Локально в Claude Code, с тем же `.env`:
+
+```sh
+claude mcp add garmin -s user -- node --env-file="$PWD/../.env" --experimental-strip-types --no-warnings "$PWD/src/stdio.ts"
+```
+
+В облаке воркер разворачивается из этого клона по инструкции автора, а ключи intervals.icu добавляются как секреты: `npx wrangler secret put INTERVALS_API_KEY` и `npx wrangler secret put INTERVALS_ATHLETE_ID`.
+
+Инструменты записи появляются, только когда заданы оба ключа, без них сервер такой же, как у автора. Менять и удалять можно только тренировки, гонки и заметки инструменты не трогают. Чтобы тренировка дошла до часов, в intervals.icu должен быть подключён Garmin с выгрузкой плановых тренировок. Он отправляет тренировки на ближайшие 7 дней.
+
+## Лицензия
+
+MIT. `archive/src/vendor/` это копия клиента Garmin из colincooperio/garmin-mcp под его лицензией MIT, текст в `archive/src/vendor/LICENSE`.

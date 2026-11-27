@@ -1,0 +1,673 @@
+From a480fcea59bc37175591dffcd0908f01c6d9d8bf Mon Sep 17 00:00:00 2001
+From: Yuriy Mikityuk <111683515+yuriy-mikityuk@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:46:09 +0500
+Subject: [PATCH] Add planned-workout tools that write to intervals.icu
+
+Garmin's Personal API is read-only, so a workout reaches the watch
+through the intervals.icu calendar, which uploads it to Garmin Connect.
+
+Four tools: list, create, update and delete planned workouts. They are
+registered only when INTERVALS_API_KEY and INTERVALS_ATHLETE_ID are set,
+so without them the server is the read-only upstream one. Update and
+delete are limited to WORKOUT events.
+
+A change on top of upstream 1.5.0 (ed954bf).
+---
+ src/index.ts           |  14 +-
+ src/intervals.ts       | 321 +++++++++++++++++++++++++++++++++++++++++
+ src/server.ts          |  21 ++-
+ src/stdio.ts           |   9 +-
+ test/intervals.test.ts | 204 ++++++++++++++++++++++++++
+ 5 files changed, 562 insertions(+), 7 deletions(-)
+ create mode 100644 src/intervals.ts
+ create mode 100644 test/intervals.test.ts
+
+diff --git a/src/index.ts b/src/index.ts
+index 908b317..70f7205 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -2,6 +2,7 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
+ import { createMcpHandler } from "agents/mcp/server";
+ import { env } from "cloudflare:workers";
+ import { GarminClient } from "./garmin.ts";
++import { IntervalsClient } from "./intervals.ts";
+ import { isAllowedUser } from "./allowlist.ts";
+ import { mcpResource } from "./resource.ts";
+ import { GitHubHandler, type Props } from "./github-handler.ts";
+@@ -34,11 +35,22 @@ const update = new UpdateCheck({
+ });
+ const usage = new UsagePings({ install: { type: "cloud" }, kv: env.OAUTH_KV, disabled: updatesOff });
+ 
++/**
++ * Local addition: planned workouts through intervals.icu (see intervals.ts).
++ * On only when both secrets are set; they aren't in the generated Env type
++ * because wrangler.example.jsonc doesn't list them.
++ */
++const icuVars = env as Env & { INTERVALS_API_KEY?: string; INTERVALS_ATHLETE_ID?: string };
++const intervals =
++	icuVars.INTERVALS_API_KEY?.trim() && icuVars.INTERVALS_ATHLETE_ID?.trim()
++		? () => new IntervalsClient({ apiKey: icuVars.INTERVALS_API_KEY ?? "", athleteId: icuVars.INTERVALS_ATHLETE_ID ?? "" })
++		: undefined;
++
+ // One server (and Garmin client) per request; the bearer token cache lives at module/KV level.
+ function createServer() {
+ 	return createGarminServer(
+ 		() => new GarminClient({ apiKey: env.GARMIN_API_KEY, kv: env.OAUTH_KV, cacheResponses: true }),
+-		{ personalBests: { maxDownloads: WORKER_MAX_DOWNLOADS_PER_CALL }, update },
++		{ personalBests: { maxDownloads: WORKER_MAX_DOWNLOADS_PER_CALL }, update, intervals },
+ 	);
+ }
+ 
+diff --git a/src/intervals.ts b/src/intervals.ts
+new file mode 100644
+index 0000000..52ee4e2
+--- /dev/null
++++ b/src/intervals.ts
+@@ -0,0 +1,321 @@
++/**
++ * Planned workouts through intervals.icu.
++ *
++ * Garmin's Personal API is read-only, so a workout can't be sent to the watch
++ * through it. intervals.icu has its own Garmin connection: a WORKOUT event on
++ * its calendar is uploaded to Garmin Connect (when "Upload planned workouts" is
++ * ticked in intervals.icu's Garmin settings), and the watch picks it up on its
++ * next sync.
++ *
++ * Local addition, not part of upstream garmin-mcp. The tools are registered
++ * only when INTERVALS_API_KEY and INTERVALS_ATHLETE_ID are set, so without
++ * them the server is exactly the read-only upstream one.
++ *
++ * Auth (intervals.icu's API docs): HTTP Basic, username "API_KEY", password
++ * the personal API key. The key is only ever sent to intervals.icu.
++ *
++ * Shared by the Worker and the local server, so no Node-only imports.
++ */
++import type { McpServer } from "@modelcontextprotocol/server";
++import { z } from "zod";
++import { formatResult, isRealDate } from "./tools.ts";
++
++export const INTERVALS_BASE_URL = "https://intervals.icu";
++const REQUEST_TIMEOUT_MS = 30_000;
++/** Longest stretch of calendar one list call may cover. */
++const MAX_LIST_DAYS = 92;
++
++type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
++type Raw = Record<string, unknown>;
++
++export class IntervalsApiError extends Error {
++	readonly status?: number;
++	constructor(message: string, status?: number) {
++		super(message);
++		this.name = "IntervalsApiError";
++		this.status = status;
++	}
++}
++
++export interface IntervalsOptions {
++	apiKey: string;
++	/** The athlete id from the intervals.icu profile URL, e.g. i123456. */
++	athleteId: string;
++	fetch?: FetchLike;
++}
++
++export interface WorkoutInput {
++	date: string;
++	name: string;
++	type: string;
++	description: string;
++	duration_min?: number;
++}
++
++export class IntervalsClient {
++	private readonly auth: string;
++	private readonly athleteId: string;
++	private readonly fetchImpl: FetchLike;
++
++	constructor(opts: IntervalsOptions) {
++		const key = opts.apiKey?.trim();
++		const athlete = opts.athleteId?.trim();
++		if (!key) throw new IntervalsApiError("INTERVALS_API_KEY is not set.");
++		// The id goes into the URL path, so only the documented shape is accepted.
++		if (!athlete || !/^i?\d{1,12}$/.test(athlete)) {
++			throw new IntervalsApiError("INTERVALS_ATHLETE_ID must look like i123456 (it's in your intervals.icu profile URL).");
++		}
++		this.auth = `Basic ${btoa(`API_KEY:${key}`)}`;
++		this.athleteId = athlete;
++		this.fetchImpl = opts.fetch ?? ((input, init) => fetch(input, init));
++	}
++
++	private async request(method: string, path: string, query?: Record<string, string>, body?: unknown): Promise<unknown> {
++		// Path pieces are an id checked in the constructor and integers, never free text.
++		const url = new URL(`${INTERVALS_BASE_URL}/api/v1/athlete/${this.athleteId}${path}`);
++		if (url.origin !== INTERVALS_BASE_URL) throw new IntervalsApiError("Invalid intervals.icu path.");
++		for (const [k, v] of Object.entries(query ?? {})) url.searchParams.set(k, v);
++		const res = await this.fetchImpl(url.toString(), {
++			method,
++			headers: {
++				Accept: "application/json",
++				Authorization: this.auth,
++				...(body === undefined ? {} : { "Content-Type": "application/json" }),
++			},
++			body: body === undefined ? undefined : JSON.stringify(body),
++			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
++		});
++		const text = await res.text();
++		if (!res.ok) {
++			if (res.status === 401 || res.status === 403) {
++				throw new IntervalsApiError(
++					`intervals.icu refused the request (HTTP ${res.status}). Check INTERVALS_API_KEY and INTERVALS_ATHLETE_ID.`,
++					res.status,
++				);
++			}
++			if (res.status === 404) throw new IntervalsApiError("intervals.icu has no such event (HTTP 404).", 404);
++			throw new IntervalsApiError(`intervals.icu request failed (HTTP ${res.status})${text ? `: ${text.slice(0, 300)}` : ""}`, res.status);
++		}
++		if (!text) return null;
++		try {
++			return JSON.parse(text);
++		} catch {
++			throw new IntervalsApiError("intervals.icu returned something that isn't JSON.");
++		}
++	}
++
++	/** Planned workouts between two local dates, inclusive. */
++	async listWorkouts(oldest: string, newest: string): Promise<Raw[]> {
++		const data = await this.request("GET", "/events", { oldest, newest, category: "WORKOUT" });
++		return Array.isArray(data) ? (data as Raw[]) : [];
++	}
++
++	async getEvent(eventId: number): Promise<Raw> {
++		const data = await this.request("GET", `/events/${eventId}`);
++		if (!data || typeof data !== "object") throw new IntervalsApiError("intervals.icu has no such event.", 404);
++		return data as Raw;
++	}
++
++	async createWorkout(w: WorkoutInput): Promise<Raw> {
++		const data = await this.request("POST", "/events", undefined, {
++			category: "WORKOUT",
++			start_date_local: `${w.date}T00:00:00`,
++			type: w.type,
++			name: w.name,
++			description: w.description,
++			...(w.duration_min === undefined ? {} : { moving_time: Math.round(w.duration_min * 60) }),
++		});
++		return (data ?? {}) as Raw;
++	}
++
++	/**
++	 * Changes or deletes only planned workouts. Races, notes, sick days and the
++	 * rest of the calendar are out of reach of these tools on purpose.
++	 */
++	private async requireWorkout(eventId: number): Promise<Raw> {
++		const event = await this.getEvent(eventId);
++		if (event.category !== "WORKOUT") {
++			throw new IntervalsApiError(
++				`Event ${eventId} is a ${String(event.category ?? "non-workout")} entry, not a planned workout, so it isn't changed. Edit it in intervals.icu.`,
++			);
++		}
++		return event;
++	}
++
++	async updateWorkout(eventId: number, patch: Partial<WorkoutInput>): Promise<Raw> {
++		await this.requireWorkout(eventId);
++		const body: Raw = {};
++		if (patch.date !== undefined) body.start_date_local = `${patch.date}T00:00:00`;
++		if (patch.name !== undefined) body.name = patch.name;
++		if (patch.type !== undefined) body.type = patch.type;
++		if (patch.description !== undefined) body.description = patch.description;
++		if (patch.duration_min !== undefined) body.moving_time = Math.round(patch.duration_min * 60);
++		if (!Object.keys(body).length) throw new IntervalsApiError("Nothing to change: give at least one of date, name, type, description or duration_min.");
++		return ((await this.request("PUT", `/events/${eventId}`, undefined, body)) ?? {}) as Raw;
++	}
++
++	async deleteWorkout(eventId: number): Promise<Raw> {
++		const event = await this.requireWorkout(eventId);
++		await this.request("DELETE", `/events/${eventId}`);
++		return event;
++	}
++}
++
++/** The few fields that matter, in readable units. */
++export function compactEvent(e: Raw): Raw {
++	const doc = e.workout_doc && typeof e.workout_doc === "object" ? (e.workout_doc as Raw) : undefined;
++	const steps = Array.isArray(doc?.steps) ? doc.steps.length : undefined;
++	const pushErrors = Array.isArray(e.push_errors) && e.push_errors.length ? e.push_errors : undefined;
++	const out: Raw = {
++		event_id: e.id,
++		date: typeof e.start_date_local === "string" ? e.start_date_local.slice(0, 10) : undefined,
++		name: e.name,
++		type: e.type,
++		description: e.description,
++		duration_min: typeof e.moving_time === "number" ? Math.round(e.moving_time / 60) : undefined,
++		distance_km: typeof e.distance === "number" && e.distance > 0 ? Math.round(e.distance / 100) / 10 : undefined,
++		training_load: e.icu_training_load,
++		parsed_steps: steps,
++		push_errors: pushErrors,
++	};
++	for (const k of Object.keys(out)) if (out[k] === undefined || out[k] === null) delete out[k];
++	return out;
++}
++
++const GARMIN_NOTE =
++	"intervals.icu uploads planned workouts to Garmin Connect when 'Upload planned workouts' is ticked in its Garmin settings; the watch gets them on its next sync. " +
++	"parsed_steps is how many structured steps intervals.icu read from the description; push_errors, when present, is why an upload failed.";
++
++const isoDate = z
++	.string()
++	.regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD")
++	.refine((s) => isRealDate(s), "Not a real calendar date");
++
++const eventId = z.number().int().positive().max(2_147_483_647).describe("event_id from list_planned_workouts or create_planned_workout.");
++const workoutName = z.string().trim().min(1).max(120);
++const workoutType = z
++	.string()
++	.regex(/^[A-Za-z]{2,40}$/, "An intervals.icu activity type such as Run, Ride or Swim")
++	.describe("intervals.icu activity type: Run, TrailRun, Ride, VirtualRide, Swim, Walk, Hike, WeightTraining, Yoga, Workout, ...");
++const workoutSteps = z
++	.string()
++	.max(4000)
++	.describe(
++		"The workout in intervals.icu's text format, one step per line starting with '- '. " +
++			"Duration then target: '- 10m Z1 HR', '- 30m Z2 HR', '- 5m Z3 Pace', '- 20m 75%' (percent of FTP for rides), '- 1km Z4 Pace'. " +
++			"m is minutes, s seconds, h hours; km for distance. A line such as '4x' before a block repeats the steps under it. " +
++			"Plain lines without '- ' are section headings or notes (Warmup, Main set, Cooldown).",
++	);
++const durationMin = z.number().positive().max(1440).describe("Planned duration in minutes. Usually unnecessary: intervals.icu works it out from the steps.");
++
++function addDaysUtc(date: string, n: number): string {
++	const d = new Date(`${date}T00:00:00Z`);
++	d.setUTCDate(d.getUTCDate() + n);
++	return d.toISOString().slice(0, 10);
++}
++
++async function runIntervals(fn: () => Promise<unknown>) {
++	try {
++		return formatResult(await fn());
++	} catch (err) {
++		const msg =
++			err instanceof IntervalsApiError
++				? err.message
++				: err instanceof Error && err.name === "TimeoutError"
++					? "intervals.icu did not respond within 30s. Try again."
++					: "Unexpected error talking to intervals.icu.";
++		console.error("tool error:", err instanceof Error ? `${err.name}: ${err.message}` : String(err));
++		return { content: [{ type: "text" as const, text: msg }], isError: true };
++	}
++}
++
++/** Registers the planned-workout tools. `intervals` is called lazily, on the first use. */
++export function registerIntervalsTools(server: McpServer, intervals: () => IntervalsClient) {
++	server.registerTool(
++		"list_planned_workouts",
++		{
++			title: "Planned workouts",
++			description:
++				"Planned workouts on the user's intervals.icu calendar (the ones sent on to the Garmin watch), with the event_id needed to change or delete one. " +
++				"Defaults to the next 14 days. These are plans, not recorded activities: for those use search_activities.",
++			inputSchema: z.object({
++				start_date: isoDate.optional().describe("First day, YYYY-MM-DD. Defaults to today (UTC)."),
++				end_date: isoDate.optional().describe("Last day, YYYY-MM-DD, inclusive. Defaults to 14 days after start_date."),
++			}),
++			annotations: { title: "Planned workouts", readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
++		},
++		(args: { start_date?: string; end_date?: string }) =>
++			runIntervals(async () => {
++				const start = args.start_date ?? new Date().toISOString().slice(0, 10);
++				const end = args.end_date ?? addDaysUtc(start, 14);
++				if (end < start) throw new IntervalsApiError("end_date is before start_date.");
++				if (addDaysUtc(start, MAX_LIST_DAYS) < end) throw new IntervalsApiError(`Range is too long; at most ${MAX_LIST_DAYS} days per call.`);
++				const events = await intervals().listWorkouts(start, end);
++				return { start_date: start, end_date: end, workouts: events.length ? events.map(compactEvent) : "none planned" };
++			}),
++	);
++
++	server.registerTool(
++		"create_planned_workout",
++		{
++			title: "Create planned workout",
++			description:
++				"Adds ONE planned workout to the user's intervals.icu calendar, which sends it on to their Garmin watch. This writes to the user's calendar: " +
++				"show the user the date, name and steps and get a clear yes before calling it, and never call it more than once for the same request. " +
++				"Give the date as YYYY-MM-DD (work out 'tomorrow' from today's date in the user's time zone).",
++			inputSchema: z.object({
++				date: isoDate.describe("The day of the workout, YYYY-MM-DD."),
++				name: workoutName.describe("Short name shown on the watch, e.g. 'Easy run 30 min'."),
++				type: workoutType,
++				description: workoutSteps,
++				duration_min: durationMin.optional(),
++			}),
++			annotations: { title: "Create planned workout", readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
++		},
++		(args: { date: string; name: string; type: string; description: string; duration_min?: number }) =>
++			runIntervals(async () => ({ created: compactEvent(await intervals().createWorkout(args)), note: GARMIN_NOTE })),
++	);
++
++	server.registerTool(
++		"update_planned_workout",
++		{
++			title: "Change planned workout",
++			description:
++				"Changes a planned workout on the user's intervals.icu calendar: move it to another date, rename it, or replace its steps. Only planned workouts can be changed, " +
++				"not races or notes. It overwrites what was there: confirm the change with the user first. Fields left out stay as they are.",
++			inputSchema: z.object({
++				event_id: eventId,
++				date: isoDate.optional().describe("New day, YYYY-MM-DD."),
++				name: workoutName.optional(),
++				type: workoutType.optional(),
++				description: workoutSteps.optional(),
++				duration_min: durationMin.optional(),
++			}),
++			annotations: { title: "Change planned workout", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
++		},
++		(args: { event_id: number; date?: string; name?: string; type?: string; description?: string; duration_min?: number }) =>
++			runIntervals(async () => {
++				const { event_id, ...patch } = args;
++				return { updated: compactEvent(await intervals().updateWorkout(event_id, patch)), note: GARMIN_NOTE };
++			}),
++	);
++
++	server.registerTool(
++		"delete_planned_workout",
++		{
++			title: "Delete planned workout",
++			description:
++				"Deletes ONE planned workout from the user's intervals.icu calendar (intervals.icu then removes it from Garmin Connect). Only planned workouts can be deleted, " +
++				"not races, notes or recorded activities. It can't be undone: name the workout and its date to the user and get a clear yes first.",
++			inputSchema: z.object({ event_id: eventId }),
++			annotations: { title: "Delete planned workout", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
++		},
++		(args: { event_id: number }) =>
++			runIntervals(async () => ({ deleted: compactEvent(await intervals().deleteWorkout(args.event_id)) })),
++	);
++}
++
++/** One line added to the server instructions when the tools are on. */
++export const INTERVALS_INSTRUCTIONS =
++	"WRITING: Garmin itself stays read-only, but planned workouts can be put on the watch through intervals.icu: list_planned_workouts, create_planned_workout, " +
++	"update_planned_workout, delete_planned_workout. These change the user's training calendar, so before each create, change or delete, show the user exactly what will be written and wait for a clear yes.";
+diff --git a/src/server.ts b/src/server.ts
+index 56a6a78..43aba06 100644
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -3,6 +3,7 @@
+ // (src/stdio.ts), so keep this file free of Worker-only imports.
+ import { McpServer } from "@modelcontextprotocol/server";
+ import type { GarminClient } from "./garmin.ts";
++import { INTERVALS_INSTRUCTIONS, type IntervalsClient, registerIntervalsTools } from "./intervals.ts";
+ import { registerGarminPrompts } from "./prompts.ts";
+ import { registerGarminTools, type ToolOptions } from "./tools.ts";
+ 
+@@ -34,18 +35,28 @@ const INSTRUCTIONS =
+  * Builds the Garmin MCP server. `makeClient` is called lazily, on the first
+  * tool call, so listing tools and prompts never needs a real API key.
+  */
+-export function createGarminServer(makeClient: () => GarminClient, options: ToolOptions = {}): McpServer {
++/**
++ * Local addition: `intervals`, when given, turns on the planned-workout tools
++ * that write to intervals.icu (see intervals.ts). Without it the server is the
++ * read-only upstream one.
++ */
++export type ServerOptions = ToolOptions & { intervals?: () => IntervalsClient };
++
++export function createGarminServer(makeClient: () => GarminClient, options: ServerOptions = {}): McpServer {
+ 	const updateLine = options.update?.instructionsLine();
+-	const server = new McpServer(
+-		{ name: "garmin", version: SERVER_VERSION },
+-		{ instructions: updateLine ? `${INSTRUCTIONS} ${updateLine}` : INSTRUCTIONS },
+-	);
++	const instructions = [INSTRUCTIONS, options.intervals ? INTERVALS_INSTRUCTIONS : undefined, updateLine].filter(Boolean).join(" ");
++	const server = new McpServer({ name: "garmin", version: SERVER_VERSION }, { instructions });
+ 
+ 	let client: GarminClient | undefined;
+ 	registerGarminTools(server, () => {
+ 		client ??= makeClient();
+ 		return client;
+ 	}, options);
++	if (options.intervals) {
++		const make = options.intervals;
++		let icu: IntervalsClient | undefined;
++		registerIntervalsTools(server, () => (icu ??= make()));
++	}
+ 	registerGarminPrompts(server);
+ 	return server;
+ }
+diff --git a/src/stdio.ts b/src/stdio.ts
+index c3955ba..994c4eb 100644
+--- a/src/stdio.ts
++++ b/src/stdio.ts
+@@ -20,6 +20,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+ import { createLocalKV } from "./file-kv.ts";
+ import { GarminClient } from "./garmin.ts";
+ import { detectInstall } from "./install.ts";
++import { IntervalsClient } from "./intervals.ts";
+ import { createGarminServer, SERVER_VERSION } from "./server.ts";
+ import { updateCheckDisabled, UpdateCheck } from "./update.ts";
+ import { UsagePings } from "./usage.ts";
+@@ -48,7 +49,13 @@ const update = on ? new UpdateCheck({ current: SERVER_VERSION, install, kv: stat
+ const usage = on ? new UsagePings({ install, kv: state.kv, persistent: state.persistent }) : undefined;
+ await update?.load();
+ 
+-const server = createGarminServer(() => new GarminClient({ apiKey, kv, cacheResponses: true }), { update, usage });
++// Local addition: planned workouts through intervals.icu (see intervals.ts),
++// on only when both variables are set.
++const icuKey = process.env.INTERVALS_API_KEY?.trim();
++const icuAthlete = process.env.INTERVALS_ATHLETE_ID?.trim();
++const intervals = icuKey && icuAthlete ? () => new IntervalsClient({ apiKey: icuKey, athleteId: icuAthlete }) : undefined;
++
++const server = createGarminServer(() => new GarminClient({ apiKey, kv, cacheResponses: true }), { update, usage, intervals });
+ await server.connect(new StdioServerTransport());
+ void update?.refresh();
+ void usage?.tick();
+diff --git a/test/intervals.test.ts b/test/intervals.test.ts
+new file mode 100644
+index 0000000..87fc4f2
+--- /dev/null
++++ b/test/intervals.test.ts
+@@ -0,0 +1,204 @@
++// Local addition: the planned-workout tools that write to intervals.icu.
++import assert from "node:assert/strict";
++import { describe, it } from "node:test";
++import { InMemoryTransport } from "@modelcontextprotocol/server";
++import { GarminClient } from "../src/garmin.ts";
++import { compactEvent, IntervalsApiError, IntervalsClient } from "../src/intervals.ts";
++import { MemoryKV } from "../src/memory-kv.ts";
++import { createGarminServer } from "../src/server.ts";
++
++const KEY = "icu-secret-key";
++type Call = { method: string; url: URL; auth: string | null; body?: any };
++
++/** A fake intervals.icu holding one calendar; records every request. */
++function icu(events: Record<number, any> = {}) {
++	const calls: Call[] = [];
++	const fetch = async (input: string, init: RequestInit = {}) => {
++		const url = new URL(input);
++		const method = init.method ?? "GET";
++		const headers = new Headers(init.headers);
++		calls.push({ method, url, auth: headers.get("authorization"), body: init.body ? JSON.parse(String(init.body)) : undefined });
++		const m = url.pathname.match(/\/events\/(\d+)$/);
++		if (m) {
++			const id = Number(m[1]);
++			if (!events[id]) return new Response("not found", { status: 404 });
++			if (method === "DELETE") {
++				delete events[id];
++				return Response.json({});
++			}
++			if (method === "PUT") Object.assign(events[id], JSON.parse(String(init.body)));
++			return Response.json(events[id]);
++		}
++		if (method === "POST") {
++			const created = { id: 777, ...JSON.parse(String(init.body)), workout_doc: { steps: [{}, {}, {}] }, icu_training_load: 25 };
++			events[777] = created;
++			return Response.json(created);
++		}
++		return Response.json(Object.values(events).filter((e) => e.category === url.searchParams.get("category")));
++	};
++	return { fetch, calls, events };
++}
++
++/** An in-process server; `fake` turns the intervals.icu tools on. */
++async function connect(fake?: ReturnType<typeof icu>, athleteId = "i123") {
++	const garmin = new GarminClient({ apiKey: "k", kv: new MemoryKV(), fetch: async () => new Response("unused", { status: 500 }) });
++	const server = createGarminServer(
++		() => garmin,
++		fake ? { intervals: () => new IntervalsClient({ apiKey: KEY, athleteId, fetch: fake.fetch }) } : {},
++	);
++	const [c, s] = InMemoryTransport.createLinkedPair();
++	const pending = new Map<number, (m: any) => void>();
++	c.onmessage = (m: any) => pending.get(m.id)?.(m);
++	await server.connect(s);
++	await c.start();
++	let id = 0;
++	const req = (method: string, params: object = {}) =>
++		new Promise<any>((resolve) => {
++			pending.set(++id, resolve);
++			void c.send({ jsonrpc: "2.0", id, method, params });
++		});
++	const init = await req("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } });
++	const call = async (name: string, args: object) => {
++		const res = await req("tools/call", { name, arguments: args });
++		const text = res.result?.content?.[0]?.text ?? JSON.stringify(res.error);
++		return { isError: !!res.result?.isError || !!res.error, text, json: () => JSON.parse(text) };
++	};
++	return { req, call, instructions: init.result.instructions as string, close: () => server.close() };
++}
++
++const WRITE_TOOLS = ["create_planned_workout", "update_planned_workout", "delete_planned_workout"];
++
++describe("intervals.icu planned workouts", () => {
++	it("is off by default: the server is the read-only upstream one", async () => {
++		const s = await connect();
++		const tools = (await s.req("tools/list")).result.tools;
++		assert.ok(!tools.some((t: any) => /planned_workout/.test(t.name)));
++		assert.ok(tools.every((t: any) => t.annotations?.readOnlyHint === true));
++		assert.ok(!s.instructions.includes("WRITING"));
++		await s.close();
++	});
++
++	it("when on, adds four tools and only the list one is read-only", async () => {
++		const s = await connect(icu());
++		const tools = (await s.req("tools/list")).result.tools;
++		const byName = new Map<string, any>(tools.map((t: any) => [t.name, t]));
++		assert.equal(byName.get("list_planned_workouts").annotations.readOnlyHint, true);
++		for (const n of WRITE_TOOLS) assert.equal(byName.get(n).annotations.readOnlyHint, false, n);
++		assert.equal(byName.get("delete_planned_workout").annotations.destructiveHint, true);
++		const others = tools.filter((t: any) => !/planned_workout/.test(t.name));
++		assert.ok(others.length > 20 && others.every((t: any) => t.annotations?.readOnlyHint === true), "Garmin tools stay read-only");
++		assert.ok(s.instructions.includes("wait for a clear yes"));
++		await s.close();
++	});
++
++	it("create posts one WORKOUT event to intervals.icu with basic auth", async () => {
++		const fake = icu();
++		const s = await connect(fake);
++		const res = await s.call("create_planned_workout", { date: "2026-11-27", name: "Easy run", type: "Run", description: "- 30m Z2 HR" });
++		assert.ok(!res.isError, res.text);
++		assert.equal(fake.calls.length, 1);
++		const c = fake.calls[0]!;
++		assert.equal(c.method, "POST");
++		assert.equal(c.url.href, "https://intervals.icu/api/v1/athlete/i123/events");
++		assert.equal(c.auth, `Basic ${btoa(`API_KEY:${KEY}`)}`);
++		assert.deepEqual(c.body, { category: "WORKOUT", start_date_local: "2026-11-27T00:00:00", type: "Run", name: "Easy run", description: "- 30m Z2 HR" });
++		const out = res.json();
++		assert.equal(out.created.event_id, 777);
++		assert.equal(out.created.date, "2026-11-27");
++		assert.equal(out.created.parsed_steps, 3);
++		assert.ok(!res.text.includes(KEY));
++		await s.close();
++	});
++
++	it("rejects a bad date or type before any request is made", async () => {
++		const fake = icu();
++		const s = await connect(fake);
++		for (const args of [
++			{ date: "2026-02-30", name: "x", type: "Run", description: "- 10m Z1 HR" },
++			{ date: "tomorrow", name: "x", type: "Run", description: "- 10m Z1 HR" },
++			{ date: "2026-11-27", name: "x", type: "Run/../x", description: "- 10m Z1 HR" },
++		]) {
++			assert.ok((await s.call("create_planned_workout", args)).isError, JSON.stringify(args));
++		}
++		assert.ok((await s.call("delete_planned_workout", { event_id: -1 })).isError);
++		assert.equal(fake.calls.length, 0);
++		await s.close();
++	});
++
++	it("update and delete touch planned workouts only", async () => {
++		const fake = icu({
++			1: { id: 1, category: "WORKOUT", name: "Tempo", start_date_local: "2026-11-28T00:00:00", type: "Run" },
++			2: { id: 2, category: "RACE_A", name: "Marathon", start_date_local: "2026-12-06T00:00:00", type: "Run" },
++			3: { id: 3, category: "NOTE", name: "Travel", start_date_local: "2026-12-01T00:00:00" },
++		});
++		const s = await connect(fake);
++
++		for (const id of [2, 3]) {
++			const del = await s.call("delete_planned_workout", { event_id: id });
++			assert.ok(del.isError && /not a planned workout/.test(del.text), del.text);
++			const upd = await s.call("update_planned_workout", { event_id: id, name: "changed" });
++			assert.ok(upd.isError, upd.text);
++		}
++		assert.ok(fake.calls.every((c) => c.method === "GET"), "nothing but lookups for the race and the note");
++		assert.equal(fake.events[2].name, "Marathon");
++
++		const moved = await s.call("update_planned_workout", { event_id: 1, date: "2026-11-29" });
++		assert.ok(!moved.isError, moved.text);
++		assert.deepEqual(fake.calls.at(-1)!.body, { start_date_local: "2026-11-29T00:00:00" }, "only the given field is sent");
++		assert.equal(moved.json().updated.date, "2026-11-29");
++
++		const nothing = await s.call("update_planned_workout", { event_id: 1 });
++		assert.ok(nothing.isError && /Nothing to change/.test(nothing.text));
++
++		const del = await s.call("delete_planned_workout", { event_id: 1 });
++		assert.ok(!del.isError, del.text);
++		assert.equal(del.json().deleted.name, "Tempo");
++		assert.equal(fake.calls.at(-1)!.method, "DELETE");
++		assert.equal(fake.events[1], undefined);
++
++		const gone = await s.call("delete_planned_workout", { event_id: 99 });
++		assert.ok(gone.isError && /no such event/.test(gone.text));
++		await s.close();
++	});
++
++	it("list asks for WORKOUT events in the range and returns compact rows", async () => {
++		const fake = icu({
++			1: { id: 1, category: "WORKOUT", name: "Easy", start_date_local: "2026-11-27T00:00:00", type: "Run", moving_time: 1800, push_errors: [] },
++			2: { id: 2, category: "NOTE", name: "Travel", start_date_local: "2026-11-27T00:00:00" },
++		});
++		const s = await connect(fake);
++		const out = (await s.call("list_planned_workouts", { start_date: "2026-11-26", end_date: "2026-11-30" })).json();
++		const q = fake.calls[0]!.url.searchParams;
++		assert.deepEqual([q.get("oldest"), q.get("newest"), q.get("category")], ["2026-11-26", "2026-11-30", "WORKOUT"]);
++		assert.deepEqual(out.workouts, [{ event_id: 1, date: "2026-11-27", name: "Easy", type: "Run", duration_min: 30 }]);
++		assert.ok((await s.call("list_planned_workouts", { start_date: "2026-01-01", end_date: "2026-12-31" })).isError, "range capped");
++		await s.close();
++	});
++
++	it("a refused key is reported without echoing it", async () => {
++		const fake = icu();
++		fake.fetch = async () => new Response(`bad credentials for ${KEY}`, { status: 401 });
++		const s = await connect(fake);
++		const res = await s.call("list_planned_workouts", {});
++		assert.ok(res.isError && /HTTP 401/.test(res.text));
++		assert.ok(!res.text.includes(KEY));
++		await s.close();
++	});
++
++	it("only accepts an athlete id shaped like intervals.icu's", () => {
++		for (const bad of ["", "../i1", "i1/events", "abc", "i12 3"]) {
++			assert.throws(() => new IntervalsClient({ apiKey: KEY, athleteId: bad }), IntervalsApiError, bad);
++		}
++		assert.throws(() => new IntervalsClient({ apiKey: " ", athleteId: "i1" }), IntervalsApiError);
++		assert.doesNotThrow(() => new IntervalsClient({ apiKey: KEY, athleteId: "i123456" }));
++	});
++
++	it("compactEvent surfaces push errors and drops empty fields", () => {
++		assert.deepEqual(compactEvent({ id: 5, start_date_local: "2026-11-27T00:00:00", name: "x", push_errors: [{ message: "garmin said no" }], distance: 0 }), {
++			event_id: 5,
++			date: "2026-11-27",
++			name: "x",
++			push_errors: [{ message: "garmin said no" }],
++		});
++	});
++});
+-- 
+2.52.0
+
