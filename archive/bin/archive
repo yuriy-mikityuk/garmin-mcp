@@ -5,6 +5,7 @@
 #   bin/archive query "SELECT ..."
 #   bin/archive sync --budget 950     (in the foreground, output on the terminal)
 #   bin/archive backup /Volumes/Disk/garmin-archive   (the copy on another disk; the folder once)
+#   bin/archive dashboard --open      (one page with charts; the plan from intervals.icu when .env has its key)
 #   bin/archive test
 # It finds a Node new enough and, for sync and upload-intervals, takes the keys from the project's .env.
 # The daily job uses bin/sync.sh instead, which also logs and notifies.
@@ -19,6 +20,10 @@ fi
 case "${1:-}" in
 	sync | upload-intervals)
 		exec "$NODE" --env-file="$ROOT/../.env" --experimental-strip-types --no-warnings "$ROOT/src/cli.ts" "$@"
+		;;
+	dashboard)
+		# The intervals.icu key for the planned workouts, when .env is there; the page is made without it too.
+		exec "$NODE" --env-file-if-exists="$ROOT/../.env" --experimental-strip-types --no-warnings "$ROOT/src/cli.ts" "$@"
 		;;
 	test)
 		cd "$ROOT" && exec "$NODE" --experimental-strip-types --no-warnings --test test/*.test.ts

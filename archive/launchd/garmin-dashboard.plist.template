@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Runs the hourly job: a small sync, the dashboard, and the dashboard to the server (bin/hourly.sh). @ARCHIVE@ is the archive/ folder, @HOME@ the
+  home folder. Install, from archive/:
+    sed -e "s|@ARCHIVE@|$PWD|g" -e "s|@HOME@|$HOME|g" launchd/garmin-dashboard.plist.template > ~/Library/LaunchAgents/local.garmin-dashboard.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.garmin-dashboard.plist
+  Remove:
+    launchctl bootout gui/$(id -u)/local.garmin-dashboard
+    rm ~/Library/LaunchAgents/local.garmin-dashboard.plist
+  It runs at five past every hour; if the Mac is asleep then, launchd runs it once when it wakes.
+  It shows no notifications: the page says when the archive is out of date.
+  The job's own output goes to archive/data/logs/hourly.log; the file below only
+  catches what launchd itself or the shell would say, and lives where launchd
+  can always create it.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>local.garmin-dashboard</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>@ARCHIVE@/bin/hourly.sh</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>@ARCHIVE@</string>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Minute</key>
+		<integer>5</integer>
+	</dict>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>@HOME@/Library/Logs/garmin-dashboard.launchd.log</string>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/Library/Logs/garmin-dashboard.launchd.log</string>
+</dict>
+</plist>

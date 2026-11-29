@@ -9,10 +9,11 @@
 //
 // Only `sync` talks to Garmin and needs GARMIN_API_KEY in the environment.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runBackup, STALE_AFTER_DAYS } from "./backup.ts";
+import { collectDashboard, fetchPlans, readEeg, readExclusions, renderDashboard } from "./dashboard.ts";
 import { type Group, IcuStop, runUpload } from "./intervals-upload.ts";
 import { ALL_STEPS } from "./datasets.ts";
 import { DB_FILE, freshness, getMeta, insideFence, openArchive, viewsOf } from "./db.ts";
@@ -25,7 +26,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DATA = resolve(HERE, "..", "data");
 
 const USAGE = `usage (through bin/archive, which finds a Node new enough to run this):
-  bin/archive sync   [--budget N] [--interval-ms N] [--only step,step] [--history-start YYYY-MM-DD|auto]
+  bin/archive sync   [--budget N] [--interval-ms N] [--only step,step] [--history-start YYYY-MM-DD|auto] [--wait SECONDS]
   bin/archive status
   bin/archive schema
   bin/archive query "<one SELECT statement>" [--max-rows N] [--full]
@@ -33,13 +34,16 @@ const USAGE = `usage (through bin/archive, which finds a Node new enough to run 
   bin/archive backup [<folder>]   a copy on another disk: give the folder once, then the daily job keeps it
   bin/archive upload-intervals [--skip breathing,yoga] [--source garmin|strava] [--limit N] [--keys k,k] [--except k,k] [--go]
                                the archive's history to intervals.icu; without --go only the plan
+  bin/archive dashboard [--offline] [--open]
+                               one page with charts, written as dashboard.html into the data folder;
+                               asks intervals.icu for the next 7 days' plan unless --offline
 every command also takes --data DIR
 
 steps: ${ALL_STEPS.join(", ")}`;
 
 /** Options that take a value, and switches that do not. Anything else is refused. */
-const VALUE_OPTIONS = ["data", "budget", "interval-ms", "only", "history-start", "max-rows", "skip", "source", "limit", "keys", "except"];
-const SWITCHES = ["full", "go"];
+const VALUE_OPTIONS = ["data", "wait", "budget", "interval-ms", "only", "history-start", "max-rows", "skip", "source", "limit", "keys", "except"];
+const SWITCHES = ["full", "go", "offline", "open"];
 
 /**
  * Splits the command line into options and the rest. Both `--name value` and `--name=value` work.
@@ -169,6 +173,18 @@ function takeLock(file: string): string | undefined {
 	return undefined;
 }
 
+/** takeLock, tried again every 5 s for up to `seconds` while another process holds the lock. */
+async function takeLockWithin(file: string, seconds: number, onWait: () => void): Promise<string | undefined> {
+	const until = Date.now() + seconds * 1000;
+	let mine = takeLock(file);
+	if (!mine && seconds > 0) onWait();
+	while (!mine && Date.now() < until) {
+		await new Promise((r) => setTimeout(r, 5000));
+		mine = takeLock(file);
+	}
+	return mine;
+}
+
 /** Removes the lock only while it is still this process's own. */
 function releaseLock(file: string, mine: string): void {
 	try {
@@ -202,10 +218,13 @@ async function sync(flags: Record<string, string>, dataDir: string): Promise<num
 	if (historyStart !== undefined && historyStart !== "auto" && !isDay(historyStart)) throw new Error("--history-start must be YYYY-MM-DD or auto");
 	const budget = positiveInt(flags.budget, "budget");
 	const minIntervalMs = positiveInt(flags["interval-ms"], "interval-ms");
+	// --wait N (the daily job): a short run that holds the lock (the hourly one, both started at once
+	// after a wake) is waited for, up to N seconds, instead of the day's run being given up.
+	const wait = positiveInt(flags.wait, "wait") ?? 0;
 
 	mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 	const lock = join(dataDir, "sync.lock");
-	const mine = takeLock(lock);
+	const mine = await takeLockWithin(lock, wait, () => console.log(`${stamp()} another sync is running; waiting up to ${wait} s for it`));
 	if (!mine) {
 		console.log(`${stamp()} another sync is running; nothing to do`);
 		return 0;
@@ -456,6 +475,52 @@ async function uploadIntervals(flags: Record<string, string>, dataDir: string): 
 	}
 }
 
+/**
+ * The dashboard (src/dashboard.ts), written as dashboard.html into the data folder. It only reads the
+ * archive. The one request it makes is to intervals.icu for the planned workouts, and only with the key.
+ */
+async function dashboard(flags: Record<string, string>, dataDir: string): Promise<number> {
+	const offline = flags.offline !== undefined && flags.offline !== "false";
+	const open = flags.open !== undefined && flags.open !== "false";
+	const db = openArchive(dataDir, { readOnly: true });
+	let data: ReturnType<typeof collectDashboard>;
+	try {
+		// Activities the owner does not count (a flight, a second record of one ride), one key per line.
+		const exclude = readExclusions(join(dataDir, "dashboard-exclude"));
+		data = collectDashboard(db, { syncRunning: lockHolder(join(dataDir, "sync.lock")) !== undefined, exclude });
+	} finally {
+		db.close();
+	}
+	data.plans = offline
+		? { state: "off", note: "планы не запрашивались (--offline)", items: [] }
+		: await fetchPlans({ apiKey: process.env.INTERVALS_API_KEY, athleteId: process.env.INTERVALS_ATHLETE_ID, today: data.today });
+	// The Muse headband's recordings made with REMind (remind-eeg), when .env names its data folder.
+	data.eeg = readEeg(process.env.REMIND_DATA_DIR || undefined, data.timeZone, data.today);
+	const html = renderDashboard(data);
+	// Health data: the page is the owner's alone, and never half written.
+	process.umask(0o077);
+	const out = join(dataDir, "dashboard.html");
+	const tmp = `${out}.${process.pid}.tmp`;
+	try {
+		writeFileSync(tmp, html, { mode: 0o600 });
+		renameSync(tmp, out);
+		chmodSync(out, 0o600);
+	} catch (err) {
+		rmSync(tmp, { force: true });
+		throw err;
+	}
+	// A run killed between the write and the rename leaves its half page behind: clear those of runs that are gone.
+	for (const name of readdirSync(dataDir)) {
+		const pid = Number(/^dashboard\.html\.(\d+)\.tmp$/.exec(name)?.[1]);
+		if (pid && pid !== process.pid && !alive(pid)) rmSync(join(dataDir, name), { force: true });
+	}
+	const plans = data.plans.state === "ok" ? `${data.plans.items.length} from intervals.icu` : data.plans.state === "off" ? "not asked" : `not received (${data.plans.note})`;
+	console.log(`dashboard: ${out}`);
+	console.log(oneLine(`  last night ${data.night?.day ?? "none"}, planned workouts ${plans}${data.warning ? `; ${data.warning}` : ""}`));
+	if (open && spawnSync("/usr/bin/open", [out], { stdio: "ignore" }).status !== 0) console.log("  could not open it; open the file in a browser");
+	return 0;
+}
+
 function printImport(s: ImportSummary): void {
 	// Names out of the zip are printed; a line break or an escape in one must not reach the terminal.
 	const say = (line: string) => console.log(oneLine(line));
@@ -631,7 +696,7 @@ async function main(): Promise<number> {
 	const dataDir = resolve(flags.data ?? (process.env.GARMIN_ARCHIVE_DIR || DEFAULT_DATA));
 	// A word the command does not take is a mistake (a mistyped option, say), not something to pass over.
 	const extra = rest.slice(rest[0] === "query" || rest[0] === "import" || rest[0] === "backup" ? 2 : 1);
-	if (rest[0] && ["sync", "status", "schema", "query", "import", "backup", "upload-intervals"].includes(rest[0]) && extra.length) throw new Error(`unexpected argument: ${extra[0]!.slice(0, 60)}`);
+	if (rest[0] && ["sync", "status", "schema", "query", "import", "backup", "upload-intervals", "dashboard"].includes(rest[0]) && extra.length) throw new Error(`unexpected argument: ${extra[0]!.slice(0, 60)}`);
 	switch (rest[0]) {
 		case "sync":
 			return sync(flags, dataDir);
@@ -647,6 +712,8 @@ async function main(): Promise<number> {
 			return backup(rest[1], dataDir);
 		case "upload-intervals":
 			return uploadIntervals(flags, dataDir);
+		case "dashboard":
+			return dashboard(flags, dataDir);
 		default:
 			console.log(USAGE);
 			// Exit code 2 is kept for a refused or missing key.

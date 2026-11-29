@@ -47,7 +47,7 @@ until /usr/bin/nc -z -G 5 "$HOST" 443 >/dev/null 2>&1; do
 done
 
 # caffeinate keeps the Mac from going back to sleep for the few minutes the run takes.
-/usr/bin/caffeinate -i "$NODE" --env-file="$ENV_FILE" --experimental-strip-types --no-warnings "$ROOT/src/cli.ts" sync "$@" >>"$LOG" 2>&1
+/usr/bin/caffeinate -i "$NODE" --env-file="$ENV_FILE" --experimental-strip-types --no-warnings "$ROOT/src/cli.ts" sync --wait 900 "$@" >>"$LOG" 2>&1
 code=$?
 case "$code" in
 	0) ;;

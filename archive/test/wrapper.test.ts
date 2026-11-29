@@ -130,8 +130,11 @@ function project(o: { envFile?: boolean } = {}) {
 
 /** The line the stand-in command line prints when started with these arguments, the .env loaded. */
 const stubLine = (...args: string[]) => `stub cli: started with ${JSON.stringify(args)}, .env loaded`;
-/** What the log holds after a sync started with these arguments, and the copy that follows it, which gets neither them nor the key. */
-const ranLines = (...args: string[]) => [stubLine("sync", ...args), "stub cli: a line on stderr", 'stub cli: started with ["backup"], .env not loaded', "stub cli: a line on stderr"];
+/**
+ * What the log holds after a sync started with these arguments, and the copy that follows it, which gets neither them nor the key.
+ * The daily sync waits up to 15 minutes for a short run that holds the lock (the hourly one, started with it after a wake).
+ */
+const ranLines = (...args: string[]) => [stubLine("sync", "--wait", "900", ...args), "stub cli: a line on stderr", 'stub cli: started with ["backup"], .env not loaded', "stub cli: a line on stderr"];
 
 describe("bin/sync.sh, the daily job's entry point", () => {
 	it("a sync that went well: exit code 0, no notification, and what it printed is in data/logs/sync.log", () => {
@@ -150,7 +153,7 @@ describe("bin/sync.sh, the daily job's entry point", () => {
 
 		// The next day's run adds to the log.
 		assert.equal(t.run().code, 0);
-		assert.equal(t.logged().filter((line) => line === stubLine("sync")).length, 2);
+		assert.equal(t.logged().filter((line) => line === stubLine("sync", "--wait", "900")).length, 2);
 	});
 
 	it("exit code 2, the key refused or missing, is passed on with the notification about the key", () => {
