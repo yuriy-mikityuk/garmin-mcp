@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runBackup, STALE_AFTER_DAYS } from "./backup.ts";
 import { collectDashboard, fetchPlans, readEeg, readExclusions, renderDashboard } from "./dashboard.ts";
+import { readWakeGoals } from "./sleep-regime.ts";
 import { type Group, IcuStop, runUpload } from "./intervals-upload.ts";
 import { ALL_STEPS } from "./datasets.ts";
 import { DB_FILE, freshness, getMeta, insideFence, openArchive, viewsOf } from "./db.ts";
@@ -487,7 +488,9 @@ async function dashboard(flags: Record<string, string>, dataDir: string): Promis
 	try {
 		// Activities the owner does not count (a flight, a second record of one ride), one key per line.
 		const exclude = readExclusions(join(dataDir, "dashboard-exclude"));
-		data = collectDashboard(db, { syncRunning: lockHolder(join(dataDir, "sync.lock")) !== undefined, exclude });
+		// The wake-up goals, one "YYYY-MM-DD HH:MM" per line: from that day on, up by that time.
+		const wakeGoals = readWakeGoals(join(dataDir, "wake-goals"));
+		data = collectDashboard(db, { syncRunning: lockHolder(join(dataDir, "sync.lock")) !== undefined, exclude, wakeGoals });
 	} finally {
 		db.close();
 	}

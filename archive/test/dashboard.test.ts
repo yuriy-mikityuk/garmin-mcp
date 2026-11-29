@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { after, afterEach, describe, it, mock } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { collectDashboard, type DashboardData, type Eeg, fetchPlans, normalBand, onDays, type Plans, readEeg, readExclusions, renderDashboard, rollingMean, SPORTS } from "../src/dashboard.ts";
+import { clockText, collectSleepRegime, goalMinutes, readWakeGoals, type SleepRegime, type WakeGoal } from "../src/sleep-regime.ts";
 import { openArchive, setMeta } from "../src/db.ts";
 import { IMPORT_VIEWS } from "../src/imports-schema.ts";
 import { addDays, todayIn } from "../src/util.ts";
@@ -66,6 +67,21 @@ const AT = "2026-11-29T00:00:00.000Z";
 /** Garmin's "local" timestamps: the wall-clock time in milliseconds, read as if it were UTC. */
 const localMs = (wall: string) => Date.parse(`${wall}Z`);
 
+/** A daytime nap on the wall clock, "YYYY-MM-DDTHH:MM:SS"; offset: minutes ahead of GMT (Tashkent's 300 unless told), null for none. */
+type Nap = { start: string; end: string; offset?: number | null };
+const gmtText = (wall: string, offset: number) => new Date(localMs(wall) - offset * 60000).toISOString().slice(0, 19);
+const napDto = (n: Nap) => {
+	const offset = n.offset === undefined ? 300 : n.offset;
+	return {
+		calendarDate: n.start.slice(0, 10),
+		napTimeSec: (localMs(n.end) - localMs(n.start)) / 1000,
+		napStartTimestampGMT: gmtText(n.start, offset ?? 300),
+		napEndTimestampGMT: gmtText(n.end, offset ?? 300),
+		napFeedback: null,
+		...(offset === null ? {} : { napStartTimeOffset: offset, napEndTimeOffset: offset }),
+	};
+};
+
 /**
  * An archive in a temp folder (or in `dir`), with the profile's zone, and ways to put into it what
  * the sync and the imports would: day answers, activities, Strava rows, export records, runs.
@@ -87,10 +103,11 @@ function bench(zone: string | null = "Asia/Tashkent", dir = tempDir()) {
 		/** A day of the daily summary; null is a day without a resting heart rate. */
 		daily: (day: string, restingHr: number | null) => dayData("daily_summary", day, { calendarDate: day, heartRate: restingHr === null ? { minValue: 41 } : { restingValue: restingHr, minValue: 41 } }),
 		/** A night of `hours`, filed under the day of waking up. Clock times are "YYYY-MM-DDTHH:MM:SS" on the wall. */
-		night: (day: string, hours: number, o: { start?: string; end?: string; deep?: number; rem?: number; light?: number; awake?: number; score?: number } = {}) =>
+		night: (day: string, hours: number, o: { start?: string; end?: string; deep?: number; rem?: number; light?: number; awake?: number; score?: number; naps?: Nap[] } = {}) =>
 			dayData("sleep", day, {
 				calendarDate: day,
 				sleepTimeSeconds: Math.round(hours * 3600),
+				...(o.naps ? { dailyNapDTOS: o.naps.map(napDto) } : {}),
 				...(o.start ? { sleepStartTimestampLocal: localMs(o.start), sleepStartTimestampGMT: localMs(o.start) - 5 * 3600_000 } : {}),
 				...(o.end ? { sleepEndTimestampLocal: localMs(o.end), sleepEndTimestampGMT: localMs(o.end) - 5 * 3600_000 } : {}),
 				...(o.deep !== undefined ? { deepSleepSeconds: Math.round(o.deep * 3600) } : {}),
@@ -99,6 +116,8 @@ function bench(zone: string | null = "Asia/Tashkent", dir = tempDir()) {
 				...(o.awake !== undefined ? { awakeSleepSeconds: Math.round(o.awake * 3600) } : {}),
 				...(o.score !== undefined ? { sleepScores: { overall: { value: o.score, qualifierKey: "GOOD" } } } : {}),
 			}),
+		/** A day with daytime naps and no night, as Garmin answers it. */
+		naps: (day: string, naps: Nap[]) => dayData("sleep", day, { calendarDate: null, sleepTimeSeconds: null, napTimeSeconds: 1, sleepStartTimestampLocal: null, dailyNapDTOS: naps.map(napDto) }),
 		hrv: (day: string, o: { night: number; weekly: number; status: string; low: number; high: number }) =>
 			dayData("hrv_summary", day, { calendarDate: day, lastNightAvg: o.night, lastNight5MinHigh: o.night + 20, weeklyAvg: o.weekly, status: o.status, baseline: { lowUpper: o.low - 4, balancedLow: o.low, balancedUpper: o.high } }),
 		wake: (day: string, bodyBattery: number) => dayData("daily_extra", day, { calendarDate: day, bodyBatteryAtWakeTime: bodyBattery, bodyBatteryDuringSleep: 50 }),
@@ -152,7 +171,7 @@ function bench(zone: string | null = "Asia/Tashkent", dir = tempDir()) {
 			for (const view of Object.keys(IMPORT_VIEWS)) db.exec(`DROP VIEW IF EXISTS ${view}`);
 			db.exec("DROP TABLE import_run; DROP TABLE export_record; DROP TABLE export_file; DROP TABLE strava_activity;");
 		},
-		collect: (now: string, o: { syncRunning?: boolean; exclude?: Set<string> } = {}) => {
+		collect: (now: string, o: { syncRunning?: boolean; exclude?: Set<string>; wakeGoals?: { goals: WakeGoal[]; bad: number } } = {}) => {
 			const ro = openArchive(dir, { readOnly: true });
 			try {
 				return collectDashboard(ro, { now: new Date(now), ...o });
@@ -321,7 +340,7 @@ describe("collectDashboard: today and last night", () => {
 		assert.ok(renderDashboard(empty).includes('<p class="empty">В архиве ещё нет ни одной ночи.</p>'));
 	});
 
-	it("every value of last night: sleep and its 7-day average, HRV with Garmin's band, Body Battery of that day, resting heart rate of the newest day that has one, with that day's band", () => {
+	it("every value of last night: how long and when it slept (no score, no stages), HRV with Garmin's band, Body Battery of that day, resting heart rate of the newest day that has one, with that day's band", () => {
 		const d = cardsArchive().collect(NOW);
 		assert.equal(d.today, "2026-11-29");
 		assert.equal(d.timeZone, "Asia/Tashkent");
@@ -334,14 +353,6 @@ describe("collectDashboard: today and last night", () => {
 			start: "2026-11-28 23:40:00",
 			end: "2026-11-29 07:10:00",
 			sleepH: 7.25,
-			deepH: 1.5,
-			remH: 1.75,
-			lightH: 4,
-			awakeH: 0.25,
-			score: 83,
-			// 23rd to 29th, six nights (the 26th has none, the 22nd is the 8th day back): 42.55 / 6 = 7.0917,
-			// kept to three decimals of an hour.
-			sleepAvg7: 7.092,
 			hrv: 47,
 			hrvWeekly: 44,
 			hrvStatus: "UNBALANCED",
@@ -355,6 +366,10 @@ describe("collectDashboard: today and last night", () => {
 			restingHigh: 52.6,
 			bbWake: 71,
 		});
+		// The archive has the night's score and stages; neither reaches the card nor the page's data.
+		const page = renderDashboard(d);
+		assert.ok(page.includes('<div class="card"><div class="card-title">Сон</div><div class="card-value">7 ч 15 мин</div><div class="card-line">23:40 – 07:10</div></div>'));
+		for (const word of ["оценка", "глубокий", "лёгкий", "в среднем за 7 дней", "score", "deepH", "remH"]) assert.ok(!page.includes(word), word);
 	});
 
 	it("the series for the charts run from their first value to today: 7-day averages from the fourth value, normal ranges from the thirtieth", () => {
@@ -393,16 +408,15 @@ describe("collectDashboard: today and last night", () => {
 		assert.deepEqual(d.recovery.restingHigh, { from: "2026-11-29", values: [51.6] });
 		// The last seven days, 23rd to 29th: 6, 7, 8, 6, 7, 8, 6 hours = 48 / 7; 348 / 7 beats.
 		assert.equal(d.recovery.sleepAvg7.values.at(-1), 6.857);
-		assert.equal(d.night?.sleepAvg7, 6.857);
 		assert.equal(d.recovery.restingAvg7.values.at(-1), 49.7);
 		const page = renderDashboard(d);
-		assert.ok(page.includes('<div class="card-line">в среднем за 7 дней 6 ч 51 мин</div>'));
+		assert.ok(!page.includes("в среднем за 7 дней"), "the night card has its length and times only; the average is the recovery chart's");
 		assert.ok(page.includes('<div class="card"><div class="card-title">Пульс покоя</div><div class="card-value">48 уд/мин</div><div class="card-line">обычно 48,4–51,6, сейчас ниже полосы</div></div>'));
 	});
 
-	it("last night's sleep average, HRV and Body Battery are of the night's own day; resting heart rate and its band are today's when today has one", () => {
+	it("last night's sleep, HRV and Body Battery are of the night's own day; resting heart rate and its band are today's when today has one", () => {
 		const b = bench();
-		// Yesterday's night is last night. Its 7-day average reaches back to the 22nd, today's would not: 37 / 5 against 28 / 4.
+		// Yesterday's night is last night.
 		for (const [day, hours] of [["2026-11-22", 9], ["2026-11-25", 6], ["2026-11-26", 7], ["2026-11-27", 8], ["2026-11-28", 7]] as const) b.night(day, hours);
 		b.hrv("2026-11-28", { night: 41, weekly: 43, status: "BALANCED", low: 37, high: 51 });
 		b.hrv("2026-11-29", { night: 47, weekly: 44, status: "LOW", low: 38, high: 52 });
@@ -415,8 +429,8 @@ describe("collectDashboard: today and last night", () => {
 		const d = b.collect(NOW);
 		assert.equal(d.night?.day, "2026-11-28");
 		assert.deepEqual(
-			{ sleep: d.night?.sleepH, avg: d.night?.sleepAvg7, hrv: d.night?.hrv, weekly: d.night?.hrvWeekly, status: d.night?.hrvStatus, low: d.night?.hrvLow, high: d.night?.hrvHigh, bb: d.night?.bbWake },
-			{ sleep: 7, avg: 7.4, hrv: 41, weekly: 43, status: "BALANCED", low: 37, high: 51, bb: 33 },
+			{ sleep: d.night?.sleepH, hrv: d.night?.hrv, weekly: d.night?.hrvWeekly, status: d.night?.hrvStatus, low: d.night?.hrvLow, high: d.night?.hrvHigh, bb: d.night?.bbWake },
+			{ sleep: 7, hrv: 41, weekly: 43, status: "BALANCED", low: 37, high: 51, bb: 33 },
 		);
 		assert.deepEqual({ hr: d.night?.restingHr, day: d.night?.restingHrDay, low: d.night?.restingLow, high: d.night?.restingHigh }, { hr: 55, day: "2026-11-29", low: 48.3, high: 52.8 });
 		const page = renderDashboard(d);
@@ -1375,6 +1389,30 @@ console.log(JSON.stringify({ recordings: e.recordings, unfinished: e.unfinished 
 // ---- the page --------------------------------------------------------------------------------------
 
 /** A dashboard with something in every place, written by hand. */
+/** The sleep block of a week with the goal 12:00 in force since the 23rd; today, the 29th, counted. */
+function regimeSample(): SleepRegime {
+	return {
+		episodes: [
+			{ start: "2026-11-28 02:10", end: "2026-11-28 11:40", nap: false },
+			{ start: "2026-11-28 15:00", end: "2026-11-28 15:50", nap: true },
+			{ start: "2026-11-29 01:30", end: "2026-11-29 10:20", nap: false },
+		],
+		goals: [{ from: "2026-11-23", time: "12:00" }],
+		badGoalLines: 0,
+		days: [
+			{ day: "2026-11-28", onset: 490, wake: 1060, goal: "12:00", counted: true, napMinutes: 50, nightHours: 9.2 },
+			{ day: "2026-11-29", onset: 450, wake: 980, goal: "12:00", counted: true, napMinutes: 0, nightHours: 8.6 },
+		],
+		weeks: [
+			{ from: "2026-11-23", days: 2, onsetMedian: 470, wakeMedian: 1020, wakeEarliest: 980, wakeLatest: 1060, napDays: 1, shortNights: 0 },
+			{ from: "2026-10-26", days: 7, onsetMedian: 300, wakeMedian: 900, wakeEarliest: 841, wakeLatest: 1199, napDays: 0, shortNights: 3 },
+		],
+		streak: 2,
+		todayState: "counted",
+		napsFrom: "2026-05-20",
+	};
+}
+
 function sample(): DashboardData {
 	return {
 		generatedAt: "2026-11-29T04:00:00.000Z",
@@ -1387,12 +1425,6 @@ function sample(): DashboardData {
 			start: "2026-11-28 23:40:00",
 			end: "2026-11-29 07:10:00",
 			sleepH: 7.25,
-			deepH: 1.5,
-			remH: 1.75,
-			lightH: 4,
-			awakeH: 0.25,
-			score: 83,
-			sleepAvg7: 7.1,
 			hrv: 47,
 			hrvWeekly: 44,
 			hrvStatus: "UNBALANCED",
@@ -1404,6 +1436,7 @@ function sample(): DashboardData {
 			restingHigh: 52.6,
 			bbWake: 71,
 		},
+		sleepRegime: regimeSample(),
 		week: { workouts: 5, minutes: 234, breathing: 1 },
 		plans: {
 			state: "ok",
@@ -1464,6 +1497,7 @@ function bare(): DashboardData {
 		lastGoodSync: null,
 		warning: "The archive has never been synced.",
 		night: null,
+		sleepRegime: { episodes: [], goals: [], badGoalLines: 0, days: [], weeks: [], streak: 0, todayState: "none", napsFrom: null },
 		week: { workouts: 0, minutes: 0, breathing: 0 },
 		plans: { state: "off", note: "ключа intervals.icu нет, планы не запрашивались", items: [] },
 		recovery: {
@@ -1562,11 +1596,14 @@ describe("renderDashboard", () => {
 
 	it("a time under an hour is minutes alone; from an hour on, hours and minutes", () => {
 		const d = sample();
-		Object.assign(d.night!, { sleepH: 0.5, deepH: 0.25, remH: 59.4 / 60, lightH: 1, sleepAvg7: 59.6 / 60 });
+		Object.assign(d.night!, { sleepH: 0.5 });
 		d.week = { workouts: 1, minutes: 45, breathing: 0 };
 		const page = renderDashboard(d);
-		assert.ok(page.includes('<div class="card-value">30 мин</div>'));
-		assert.ok(page.includes('<div class="card-line">глубокий 15 мин, REM 59 мин, лёгкий 1 ч 00 мин</div><div class="card-line">в среднем за 7 дней 1 ч 00 мин</div>'), "59.6 minutes round to the hour");
+		assert.ok(page.includes('<div class="card-title">Сон</div><div class="card-value">30 мин</div>'));
+		d.night!.sleepH = 59.4 / 60;
+		assert.ok(renderDashboard(d).includes('<div class="card-title">Сон</div><div class="card-value">59 мин</div>'));
+		d.night!.sleepH = 59.6 / 60;
+		assert.ok(renderDashboard(d).includes('<div class="card-title">Сон</div><div class="card-value">1 ч 00 мин</div>'), "59.6 minutes round to the hour");
 		assert.ok(page.includes("За последние 7 дней: 1 тренировка, 45 мин."));
 		d.week = { workouts: 2, minutes: 0, breathing: 0 };
 		assert.ok(renderDashboard(d).includes("За последние 7 дней: 2 тренировки, 0 мин."));
@@ -1585,12 +1622,12 @@ describe("renderDashboard", () => {
 	it("the cards, the plan, the week, the Garmin line and the year table show the numbers of the data", () => {
 		const page = renderDashboard(sample());
 		const cards = [
-			'<div class="card"><div class="card-title">Сон</div><div class="card-value">7 ч 15 мин</div><div class="card-line">23:40 – 07:10</div><div class="card-line">оценка 83 из 100</div><div class="card-line">глубокий 1 ч 30 мин, REM 1 ч 45 мин, лёгкий 4 ч 00 мин</div><div class="card-line">в среднем за 7 дней 7 ч 06 мин</div></div>',
+			'<div class="card"><div class="card-title">Сон</div><div class="card-value">7 ч 15 мин</div><div class="card-line">23:40 – 07:10</div></div>',
 			'<div class="card warn"><div class="card-title">HRV за ночь</div><div class="card-value">47 мс</div><div class="card-line">статус: вне нормы</div><div class="card-line">среднее за 7 дней 44 мс</div><div class="card-line">норма по Garmin 38–52 мс</div></div>',
 			'<div class="card warn"><div class="card-title">Пульс покоя</div><div class="card-value">62 уд/мин</div><div class="card-line">за 28 ноября</div><div class="card-line">обычно 48,2–52,6, сейчас выше полосы</div></div>',
 			'<div class="card"><div class="card-title">Body Battery утром</div><div class="card-value">71</div><div class="card-line">из 100</div></div>',
 		];
-		assert.ok(page.includes(`<div class="cards">${cards.join("")}</div>`), "the four cards in their order");
+		assert.ok(page.includes(`<section class="block" data-block="today">\n<h2>Прошлая ночь и ближайшие дни</h2>\n<div class="cards">${cards.join("")}</div>`), "the four cards in their order");
 		assert.ok(
 			page.includes(
 				'<ul class="plans"><li><span class="plan-day">пн, 30 ноября 07:15</span> <span class="plan-name">Endurance</span> <span class="muted">вело, 90 мин, нагрузка 71</span></li><li><span class="plan-day">вт, 1 декабря</span> <span class="plan-name">старт B</span> <span class="tag">старт B</span> <span class="muted">бег</span></li></ul><p class="muted">За последние 7 дней: 5 тренировок, 3 ч 54 мин, дыхательных сессий 1.</p>',
@@ -1635,7 +1672,7 @@ describe("renderDashboard", () => {
 		assert.ok(!page.includes("HRV в архиве есть с"));
 
 		const d = bare();
-		d.night = { ...sample().night!, start: null, end: null, sleepH: null, deepH: null, remH: null, lightH: null, awakeH: null, score: null, sleepAvg7: null, hrv: null, hrvWeekly: null, hrvStatus: null, hrvLow: null, hrvHigh: null, restingHr: null, restingHrDay: null, restingLow: null, restingHigh: null, bbWake: null };
+		d.night = { ...sample().night!, start: null, end: null, sleepH: null, hrv: null, hrvWeekly: null, hrvStatus: null, hrvLow: null, hrvHigh: null, restingHr: null, restingHrDay: null, restingLow: null, restingHigh: null, bbWake: null };
 		d.plans = { state: "failed", note: "intervals.icu не принял ключ (HTTP 401)", items: [] };
 		d.week = { workouts: 0, minutes: 0, breathing: 3 };
 		const empty = renderDashboard(d);
@@ -1645,6 +1682,297 @@ describe("renderDashboard", () => {
 		assert.ok(empty.includes('<p class="muted">intervals.icu не принял ключ (HTTP 401)</p><p class="muted">За последние 7 дней: тренировок нет, дыхательных сессий 3.</p>'));
 		d.plans = { state: "ok", note: "на ближайшие 7 дней в календаре intervals.icu ничего нет", items: [] };
 		assert.ok(renderDashboard(d).includes('<p class="muted">на ближайшие 7 дней в календаре intervals.icu ничего нет</p>'));
+	});
+});
+
+// ---- the sleep block ---------------------------------------------------------------------------
+
+/** HH:MM as the block keeps it: minutes from 18:00 the day before. */
+const at = (time: string) => goalMinutes(time);
+const NOON = [{ from: "2026-11-01", time: "12:00" }];
+const regime = (b: Bench, today: string, now: string, goals: WakeGoal[] = NOON) => {
+	const ro = openArchive(b.dir, { readOnly: true });
+	try {
+		return collectSleepRegime(ro, { today, now, goals });
+	} finally {
+		ro.close();
+	}
+};
+const pick = (r: SleepRegime, ...days: string[]) =>
+	Object.fromEntries(
+		days.map((day) => {
+			const d = r.days.find((x) => x.day === day);
+			return [day, d ? { onset: d.onset, wake: d.wake, counted: d.counted } : "no row"];
+		}),
+	);
+
+describe("the sleep block: goals and clock", () => {
+	it("readWakeGoals takes 'YYYY-MM-DD HH:MM' a line, sorted by day; a second line for a day replaces the first; # starts a comment; a time from 18:00 on, a day or time that does not exist, or any other text is a bad line", () => {
+		const dir = tempDir();
+		const file = join(dir, "wake-goals");
+		writeFileSync(file, "# goals\n2026-11-30 12:00\n2026-12-10 7:30   # early\n2026-12-05\t11:00\n2026-11-30 11:45\nnot a goal\n2026-02-30 10:00\n2026-12-20 18:00\n2026-12-21 9:60\n   \n");
+		assert.deepEqual(readWakeGoals(file), {
+			goals: [
+				{ from: "2026-11-30", time: "11:45" },
+				{ from: "2026-12-05", time: "11:00" },
+				{ from: "2026-12-10", time: "07:30" },
+			],
+			bad: 4,
+		});
+		assert.deepEqual(readWakeGoals(join(dir, "missing")), { goals: [], bad: 0 });
+	});
+
+	it("times are minutes from 18:00 the day before: 18:00 is 0, midnight 360, noon 1080, 17:59 is 1439; clockText reads them back on a 24-hour clock", () => {
+		assert.deepEqual(["18:00", "00:00", "12:00", "17:59", "12:17"].map(goalMinutes), [0, 360, 1080, 1439, 1097]);
+		assert.deepEqual([0, 360, 1080, 1439, 1440, -30, 1097].map(clockText), ["18:00", "00:00", "12:00", "17:59", "18:00", "17:30", "12:17"]);
+	});
+});
+
+describe("the sleep block: collectSleepRegime", () => {
+	it("stretches of sleep: the night from the watch's clock, naps from GMT plus their own offset, seconds dropped; a nap without its offset, a second copy of one, and a night filed after today are left out", () => {
+		const b = bench();
+		b.night("2026-11-27", 2.4, {
+			start: "2026-11-27T02:10:36",
+			end: "2026-11-27T07:05:36",
+			deep: 1,
+			score: 50,
+			naps: [
+				{ start: "2026-11-27T08:15:59", end: "2026-11-27T11:05:59" },
+				{ start: "2026-11-27T11:31:59", end: "2026-11-27T12:14:59" },
+				{ start: "2026-11-27T13:20:59", end: "2026-11-27T15:00:59" },
+			],
+		});
+		// Three hours ahead of GMT; the second nap has no offset.
+		b.naps("2026-07-15", [
+			{ start: "2026-07-15T14:00:00", end: "2026-07-15T15:00:00", offset: 180 },
+			{ start: "2026-07-15T16:00:00", end: "2026-07-15T16:30:00", offset: null },
+		]);
+		b.naps("2026-11-28", [{ start: "2026-11-27T13:20:59", end: "2026-11-27T15:00:59" }]);
+		b.night("2026-11-30", 7, { start: "2026-11-30T01:00:00", end: "2026-11-30T08:00:00" });
+		const r = regime(b, "2026-11-29", "2026-11-29 09:00", []);
+		assert.deepEqual(r.episodes, [
+			{ start: "2026-07-15 14:00", end: "2026-07-15 15:00", nap: true },
+			{ start: "2026-11-27 02:10", end: "2026-11-27 07:05", nap: false },
+			{ start: "2026-11-27 08:15", end: "2026-11-27 11:05", nap: true },
+			{ start: "2026-11-27 11:31", end: "2026-11-27 12:14", nap: true },
+			{ start: "2026-11-27 13:20", end: "2026-11-27 15:00", nap: true },
+		]);
+		assert.equal(r.napsFrom, "2026-07-15");
+		// Without a goal there is no wake-up; the night and the naps are there all the same.
+		assert.deepEqual(r.days, [
+			{ day: "2026-07-15", onset: null, wake: null, goal: null, counted: null, napMinutes: 60, nightHours: null },
+			// 02:10 is 490 minutes after 18:00; naps of 170, 43 and 100 minutes.
+			{ day: "2026-11-27", onset: 490, wake: null, goal: null, counted: null, napMinutes: 313, nightHours: 2.4 },
+		]);
+		assert.deepEqual(Object.keys(r.days[0]!).sort(), ["counted", "day", "goal", "napMinutes", "nightHours", "onset", "wake"], "no score, no stages");
+		assert.equal(r.todayState, "none");
+		assert.equal(r.streak, 0);
+	});
+
+	it("the wake-up is the end of the last stretch that began in the day (from 18:00) before the goal, when a night is among them; counted up to the goal plus 30 minutes", () => {
+		const b = bench();
+		// An evening nap, then the night: the night ends it.
+		b.night("2026-11-21", 8, { start: "2026-11-21T01:00:00", end: "2026-11-21T09:00:00", naps: [{ start: "2026-11-20T19:00:00", end: "2026-11-20T19:40:00" }] });
+		// An evening nap, then a night that began only after noon: no wake-up, though the nap began before the goal.
+		b.night("2026-11-22", 4, { start: "2026-11-22T13:00:00", end: "2026-11-22T17:00:00", naps: [{ start: "2026-11-21T20:00:00", end: "2026-11-21T21:00:00" }] });
+		// Begun at 17:30, before the 24th's day began: it is the 23rd's, and after the 23rd's goal.
+		b.night("2026-11-24", 15.5, { start: "2026-11-23T17:30:00", end: "2026-11-24T09:00:00" });
+		b.night("2026-11-25", 8.5, { start: "2026-11-25T04:00:00", end: "2026-11-25T12:30:00" });
+		b.night("2026-11-26", 7.5, { start: "2026-11-26T05:00:00", end: "2026-11-26T12:31:00" });
+		b.night("2026-11-27", 2.4, {
+			start: "2026-11-27T02:10:36",
+			end: "2026-11-27T07:05:36",
+			naps: [
+				{ start: "2026-11-27T08:15:59", end: "2026-11-27T11:05:59" },
+				{ start: "2026-11-27T11:31:59", end: "2026-11-27T12:14:59" },
+				{ start: "2026-11-27T13:20:59", end: "2026-11-27T15:00:59" },
+			],
+		});
+		// The 28th: a nap in the evening before, then only naps after noon. No night, so no wake-up.
+		b.naps("2026-11-28", [
+			{ start: "2026-11-27T20:05:00", end: "2026-11-27T21:20:00" },
+			{ start: "2026-11-28T13:00:00", end: "2026-11-28T15:00:00" },
+		]);
+		const r = regime(b, "2026-11-29", "2026-11-29 18:00");
+		assert.deepEqual(pick(r, "2026-11-21", "2026-11-22", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28"), {
+			"2026-11-21": { onset: at("01:00"), wake: at("09:00"), counted: true },
+			"2026-11-22": { onset: at("13:00"), wake: null, counted: false },
+			"2026-11-23": { onset: null, wake: null, counted: false },
+			"2026-11-24": { onset: -30, wake: null, counted: false },
+			"2026-11-25": { onset: at("04:00"), wake: at("12:30"), counted: true },
+			"2026-11-26": { onset: at("05:00"), wake: at("12:31"), counted: false },
+			// The nap that began at 11:31 is the last before noon; the one at 13:20 is daytime sleep.
+			"2026-11-27": { onset: at("02:10"), wake: at("12:14"), counted: true },
+			"2026-11-28": { onset: null, wake: null, counted: false },
+		});
+		assert.equal(r.days.find((d) => d.day === "2026-11-28")?.napMinutes, 75 + 120);
+		// Today has nothing yet: open, so the count starts from yesterday, which has no night: nothing.
+		assert.equal(r.todayState, "waiting");
+		assert.equal(r.streak, 0);
+		// Nor do days without a night go into the medians of the week.
+		const week = r.weeks.find((w) => w.from === "2026-11-23")!;
+		assert.deepEqual([week.wakeMedian, week.wakeEarliest, week.wakeLatest].map((v) => (v === null ? null : clockText(v))), ["12:30", "12:14", "12:31"]);
+	});
+
+	it("each day takes the goal in force on it: a later goal changes both which stretches count and the deadline", () => {
+		const b = bench();
+		b.night("2026-11-19", 9, { start: "2026-11-19T03:00:00", end: "2026-11-19T12:20:00" });
+		b.night("2026-11-21", 7, { start: "2026-11-21T03:00:00", end: "2026-11-21T10:20:00" });
+		b.night("2026-11-22", 7, { start: "2026-11-22T03:00:00", end: "2026-11-22T10:31:00" });
+		b.night("2026-11-23", 6, {
+			start: "2026-11-23T03:00:00",
+			end: "2026-11-23T09:00:00",
+			naps: [
+				{ start: "2026-11-23T10:00:00", end: "2026-11-23T10:10:00" },
+				{ start: "2026-11-23T10:30:00", end: "2026-11-23T11:00:00" },
+			],
+		});
+		const r = regime(b, "2026-11-23", "2026-11-23 20:00", [
+			{ from: "2026-11-01", time: "12:00" },
+			{ from: "2026-11-20", time: "10:00" },
+		]);
+		assert.deepEqual(
+			r.days.map((d) => [d.day, d.goal, d.wake === null ? null : clockText(d.wake), d.counted]),
+			[
+				["2026-11-19", "12:00", "12:20", true],
+				["2026-11-21", "10:00", "10:20", true],
+				["2026-11-22", "10:00", "10:31", false],
+				// The naps began at 10:00 and 10:30, not before the goal of 10:00: daytime sleep, not the night's end.
+				["2026-11-23", "10:00", "09:00", true],
+			],
+		);
+		assert.deepEqual([r.todayState, r.streak], ["counted", 1]);
+	});
+
+	it("the count: days counted in a row up to today, or up to yesterday while today is open; a day without sleep in the archive, or one before the goal, ends it", () => {
+		const build = (o: { today?: [string, string]; gap?: string; nap?: [string, string] } = {}) => {
+			const b = bench();
+			for (let day = "2026-11-21"; day <= "2026-11-28"; day = addDays(day, 1)) {
+				if (day !== o.gap) b.night(day, 8, { start: `${day}T02:00:00`, end: `${day}T10:00:00` });
+			}
+			if (o.today) b.night("2026-11-29", 8, { start: `2026-11-29T${o.today[0]}:00`, end: `2026-11-29T${o.today[1]}:00` });
+			if (o.nap) b.naps("2026-11-29", [{ start: `2026-11-29T${o.nap[0]}:00`, end: `2026-11-29T${o.nap[1]}:00` }]);
+			return b;
+		};
+		const goal = [{ from: "2026-11-25", time: "12:00" }];
+		const state = (b: Bench, now: string) => {
+			const r = regime(b, "2026-11-29", `2026-11-29 ${now}`, goal);
+			return [r.todayState, r.streak];
+		};
+		// The 25th to the 28th are counted; the days before the goal are not, and stop the count.
+		const plain = build();
+		assert.deepEqual(state(plain, "11:00"), ["waiting", 4]);
+		assert.deepEqual(state(plain, "15:00"), ["waiting", 4], "no sleep in the archive yet: the watch may not have synced");
+		assert.deepEqual(pick(regime(plain, "2026-11-29", "2026-11-29 11:00", goal), "2026-11-24"), { "2026-11-24": { onset: at("02:00"), wake: at("10:00"), counted: null } });
+		assert.deepEqual(state(build({ today: ["03:00", "11:50"] }), "13:00"), ["counted", 5]);
+		assert.deepEqual(state(build({ today: ["03:00", "12:45"] }), "13:00"), ["missed", 0]);
+		assert.deepEqual(state(build({ today: ["03:00", "11:50"], gap: "2026-11-27" }), "13:00"), ["counted", 2], "the 27th has no sleep: today and the 28th");
+		// Only a nap today, and no night: open, at 12:25 or long after; the night may not have synced.
+		assert.deepEqual(state(build({ nap: ["12:10", "12:20"] }), "12:25"), ["waiting", 4]);
+		assert.deepEqual(state(build({ nap: ["12:10", "12:20"] }), "16:00"), ["waiting", 4]);
+		// A night that began after the goal is a miss once the goal plus 30 minutes has passed.
+		assert.deepEqual(state(build({ today: ["12:40", "16:00"] }), "16:30"), ["missed", 0]);
+		// A day without a night before today ends the count, whatever its naps.
+		const napOnly = build({ gap: "2026-11-27" });
+		napOnly.naps("2026-11-27", [{ start: "2026-11-26T20:00:00", end: "2026-11-26T21:00:00" }]);
+		assert.deepEqual(state(napOnly, "11:00"), ["waiting", 1]);
+	});
+
+	it("weeks run Monday to Sunday, newest first: medians of falling asleep and waking up (across midnight; an even count is the mean of the middle two), the earliest and latest wake-up, days with more than 30 minutes of naps, nights under six hours", () => {
+		const b = bench();
+		// An evening nap and no night: a day of the week with a nap, but no wake-up for the medians.
+		b.naps("2026-11-20", [{ start: "2026-11-19T20:00:00", end: "2026-11-19T21:00:00" }]);
+		b.night("2026-11-21", 8, { start: "2026-11-20T23:00:00", end: "2026-11-21T07:00:00" });
+		b.night("2026-11-22", 6, { start: "2026-11-22T04:00:00", end: "2026-11-22T10:00:00" });
+		b.night("2026-11-23", 9.5, { start: "2026-11-22T23:30:00", end: "2026-11-23T09:00:00" });
+		b.night("2026-11-24", 5.99, { start: "2026-11-24T01:30:00", end: "2026-11-24T10:00:00" });
+		b.night("2026-11-25", 6, { start: "2026-11-25T02:00:00", end: "2026-11-25T12:40:00" });
+		b.naps("2026-11-26", [{ start: "2026-11-26T14:00:00", end: "2026-11-26T14:31:00" }]);
+		b.night("2026-11-27", 8, { start: "2026-11-27T00:00:00", end: "2026-11-27T08:00:00", naps: [{ start: "2026-11-27T15:00:00", end: "2026-11-27T15:30:00" }] });
+		b.night("2026-11-29", 8, { start: "2026-11-29T03:00:00", end: "2026-11-29T11:00:00" });
+		const r = regime(b, "2026-11-29", "2026-11-29 20:00");
+		const t = (v: number | null) => (v === null ? null : clockText(v));
+		assert.deepEqual(
+			r.weeks.map((w) => ({ ...w, onsetMedian: t(w.onsetMedian), wakeMedian: t(w.wakeMedian), wakeEarliest: t(w.wakeEarliest), wakeLatest: t(w.wakeLatest) })),
+			[
+				// Onsets 23:30, 01:30, 02:00, 00:00, 03:00: the middle one is 01:30. Wake-ups 09:00, 10:00,
+				// 12:40, 08:00, 11:00: the middle one is 10:00. The 26th has no night, and its nap began
+				// after noon; 31 minutes of it count, the 27th's 30 do not. 5.99 hours is short, 6 is not.
+				{ from: "2026-11-23", days: 6, onsetMedian: "01:30", wakeMedian: "10:00", wakeEarliest: "08:00", wakeLatest: "12:40", napDays: 1, shortNights: 1 },
+				// 23:00 and 04:00 have 01:30 between them; 07:00 and 10:00, 08:30. The 20th's nap is not a wake-up.
+				{ from: "2026-11-16", days: 3, onsetMedian: "01:30", wakeMedian: "08:30", wakeEarliest: "07:00", wakeLatest: "10:00", napDays: 1, shortNights: 0 },
+			],
+		);
+	});
+});
+
+describe("the sleep block on the page", () => {
+	const block = (page: string) => {
+		const from = page.indexOf('<section class="block" data-block="sleep">');
+		return page.slice(from, page.indexOf("</section>", from) + 10);
+	};
+
+	it("comes right after the first block: the count, the chart's place, the weeks newest first with their Sunday, and the note; no score, stages, sleep debt or SpO2", () => {
+		const page = renderDashboard(sample());
+		const s = block(page);
+		assert.ok(page.indexOf('data-block="today"') < page.indexOf('data-block="sleep"') && page.indexOf('data-block="sleep"') < page.indexOf('data-block="garmin"'));
+		assert.ok(s.startsWith('<section class="block" data-block="sleep">\n<div class="head"><h2>Режим сна</h2><div class="ranges" role="group" aria-label="Период"><button type="button" data-range="90" aria-pressed="true">90 дней</button>'));
+		assert.ok(
+			s.includes(
+				'<div class="cards"><div class="card"><div class="card-title">Подъём к цели подряд</div><div class="card-value">2 дня</div><div class="card-line">цель 12:00, засчитывается до 12:30</div><div class="card-line">сегодня подъём в 10:20, засчитан</div></div></div>',
+			),
+		);
+		assert.ok(s.includes('<h3>Сон по суткам, с 18:00 до 18:00</h3><div class="mount" id="sleep-chart"></div>'));
+		assert.ok(
+			s.includes(
+				'<tbody><tr data-end="2026-11-29"><td>23–29 ноября 2026</td><td>2</td><td>01:50</td><td>11:00</td><td>10:20</td><td>11:40</td><td>1</td><td>0</td></tr><tr data-end="2026-11-01"><td>26 октября – 1 ноября 2026</td><td>7</td><td>23:00</td><td>09:00</td><td>08:01</td><td>13:59</td><td>0</td><td>3</td></tr></tbody>',
+			),
+		);
+		assert.ok(s.includes("Дневной сон это то, что Garmin записал как дневной сон, в архиве он есть с 20 мая 2026.</p>"));
+		for (const word of ["оценк", "стади", "глубок", "rem", "долг", "spo2", "сатурац"]) assert.ok(!s.toLowerCase().includes(word), word);
+		assert.deepEqual(pageData(page).sleepRegime, regimeSample(), "the chart's numbers are in the page's data");
+	});
+
+	it("says what today is: up in time, up late, a night only after the goal, or not decided yet; the count in the right form of the word", () => {
+		const d = sample();
+		const line = () => /<div class="card-line">(сегодня[^<]*)<\/div>/.exec(renderDashboard(d))?.[1];
+		assert.equal(line(), "сегодня подъём в 10:20, засчитан");
+		Object.assign(d.sleepRegime, { todayState: "missed", streak: 0 });
+		d.sleepRegime.days[1]!.wake = at("12:45");
+		assert.equal(line(), "сегодня подъём в 12:45, не засчитан");
+		d.sleepRegime.days[1]!.wake = null;
+		assert.equal(line(), "сегодня ночной сон начался после 12:00, не засчитан");
+		d.sleepRegime.todayState = "waiting";
+		assert.equal(line(), "сегодня ещё не ясно: ночного сна в архиве пока нет");
+		d.sleepRegime.days = [];
+		assert.equal(line(), "сегодня ещё не ясно: ночного сна в архиве пока нет", "no row for today is no throw");
+		for (const [n, word] of [[1, "день"], [3, "дня"], [5, "дней"], [11, "дней"], [21, "день"]] as const) {
+			d.sleepRegime.streak = n;
+			assert.ok(renderDashboard(d).includes(`<div class="card-value">${n} ${word}</div>`), String(n));
+		}
+	});
+
+	it("before the first goal the count waits for it; without goals, a line on where to put one; bad lines of the file are counted in the note; without sleep, a line that says so", () => {
+		const d = sample();
+		d.sleepRegime.goals = [{ from: "2026-12-01", time: "11:30" }];
+		assert.ok(block(renderDashboard(d)).includes('<div class="card-value">—</div><div class="card-line">цель 11:30 действует с 1 декабря</div>'));
+		d.sleepRegime.goals = [];
+		d.sleepRegime.badGoalLines = 2;
+		const s = block(renderDashboard(d));
+		assert.ok(s.includes('<p class="muted">Цель подъёма не задана: строка «ГГГГ-ММ-ДД ЧЧ:ММ» в data/wake-goals.</p>'));
+		assert.ok(s.includes(" Строк в data/wake-goals, которые не удалось прочитать: 2.</p>"));
+		d.sleepRegime.napsFrom = null;
+		assert.ok(block(renderDashboard(d)).includes(" Дневного сна в архиве нет."));
+		assert.ok(block(renderDashboard(bare())).includes('<p class="empty">Сна в архиве нет.</p>'));
+	});
+
+	it("nothing of Garmin's diary reaches the page: lifestyle logging, food and water logs in the archive stay out of it", () => {
+		const b = cardsArchive();
+		b.record("LifestyleLogging", "2026-11-28", { dailyLogList: [{ behaviourName: "Pills-marker-7741", status: "YES", calendarDate: [2026, 11, 28] }], trackedBehaviourList: [{ behaviourName: "Mood-marker-7742" }] });
+		b.record("nutritionLogs", "2026-11-28", { food: "Food-marker-7743" });
+		b.record("HydrationLogFile", "2026-11-28", { note: "Water-marker-7744" });
+		const page = renderDashboard(b.collect(NOW, { wakeGoals: { goals: NOON, bad: 0 } }));
+		for (const word of ["marker-774", "behaviour", "Lifestyle", "nutrition", "Hydration"]) assert.ok(!page.includes(word), word);
 	});
 });
 
@@ -1921,6 +2249,22 @@ describe("bin/archive dashboard through the command line", () => {
 		assert.equal(d.volume.excluded, 1);
 		assert.deepEqual(d.week, { workouts: 1, minutes: 40, breathing: 0 });
 		assert.ok(html.includes(" Не учтены записи из списка data/dashboard-exclude: 1.</p>"));
+	});
+
+	it("the goals in wake-goals in the data folder reach the sleep block, and its bad lines are counted in the note", () => {
+		const day = todayIn(ZONE);
+		const yesterday = addDays(day, -1);
+		const a = closedArchive(undefined, (b) => {
+			b.night(yesterday, 8, { start: `${yesterday}T02:00:00`, end: `${yesterday}T10:00:00` });
+		});
+		writeFileSync(join(a.dir, "wake-goals"), `# up by noon\n${addDays(day, -3)} 12:00\nnoon\n`);
+		const r = cli(["dashboard", "--offline", "--data", a.dir]);
+		assert.equal(r.code, 0, r.all);
+		const html = readFileSync(a.page, "utf8");
+		const d = pageData(html);
+		assert.deepEqual(d.sleepRegime.goals, [{ from: addDays(day, -3), time: "12:00" }]);
+		assert.equal(d.sleepRegime.days.find((x) => x.day === yesterday)?.counted, true);
+		assert.ok(html.includes(" Строк в data/wake-goals, которые не удалось прочитать: 1.</p>"));
 	});
 
 	it("after writing the page it clears dashboard.html.<pid>.tmp files of runs that are gone, and keeps those of live processes and every other file", () => {

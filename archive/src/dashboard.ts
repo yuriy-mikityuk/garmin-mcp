@@ -11,6 +11,7 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { freshness, getMeta, viewsOf } from "./db.ts";
 import { localText } from "./imports.ts";
+import { clockText, collectSleepRegime, GRACE, goalMinutes, type SleepRegime, type SleepWeek, type WakeGoal } from "./sleep-regime.ts";
 import { addDays, daysBetween, eachDay, isDay, isObj, todayIn } from "./util.ts";
 
 type Num = number | null;
@@ -50,12 +51,6 @@ export interface Night {
 	start: string | null;
 	end: string | null;
 	sleepH: Num;
-	deepH: Num;
-	remH: Num;
-	lightH: Num;
-	awakeH: Num;
-	score: Num;
-	sleepAvg7: Num;
 	hrv: Num;
 	hrvWeekly: Num;
 	hrvStatus: string | null;
@@ -86,6 +81,8 @@ export interface DashboardData {
 	lastGoodSync: string | null;
 	warning: string | null;
 	night: Night | null;
+	/** When the owner slept, against the wake-up goal (src/sleep-regime.ts). */
+	sleepRegime: SleepRegime;
 	week: { workouts: number; minutes: number; breathing: number };
 	plans: Plans;
 	recovery: {
@@ -230,6 +227,22 @@ export interface CollectOptions {
 	syncRunning?: boolean;
 	/** Activities not to count, as "garmin:<id>" or "strava:<id>" (a flight, a second record of one ride). */
 	exclude?: Set<string>;
+	/** The wake-up goals (data/wake-goals) and how many of its lines could not be read. */
+	wakeGoals?: { goals: WakeGoal[]; bad: number };
+}
+
+/** The wall-clock time now, "YYYY-MM-DD HH:MM", in the profile's zone; one this Node does not know is the computer's, as todayIn does. */
+function wallNow(timeZone: string | null, now: Date): string {
+	const o: Intl.DateTimeFormatOptions = { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+	let f: Intl.DateTimeFormat;
+	try {
+		f = new Intl.DateTimeFormat("en-CA", { ...o, timeZone: timeZone ?? undefined });
+	} catch {
+		f = new Intl.DateTimeFormat("en-CA", o);
+	}
+	const parts = f.formatToParts(now);
+	const p = (type: string) => parts.find((x) => x.type === type)!.value;
+	return `${p("year")}-${p("month")}-${p("day")} ${p("hour")}:${p("minute")}`;
 }
 
 /** Everything the page shows, read from the archive. The planned workouts are filled in later. */
@@ -271,7 +284,8 @@ export function collectDashboard(db: DatabaseSync, o: CollectOptions = {}): Dash
 
 	// ---- last night: the newest night that ended by today (a night is filed under the day of waking up)
 	let night: Night | null = null;
-	const n = db.prepare("SELECT day, start_local, end_local, sleep_h, deep_h, rem_h, light_h, awake_h, score FROM v_sleep WHERE day <= ? ORDER BY day DESC LIMIT 1").get(today) as Record<string, unknown> | undefined;
+	// Only how long and when: no score and no stages.
+	const n = db.prepare("SELECT day, start_local, end_local, sleep_h FROM v_sleep WHERE day <= ? ORDER BY day DESC LIMIT 1").get(today) as Record<string, unknown> | undefined;
 	if (n && isDay(n.day)) {
 		const day = n.day;
 		const h = db.prepare("SELECT last_night_avg_ms, weekly_avg_ms, status, baseline_balanced_low_ms, baseline_balanced_upper_ms FROM v_hrv WHERE day = ?").get(day) as Record<string, unknown> | undefined;
@@ -282,12 +296,6 @@ export function collectDashboard(db: DatabaseSync, o: CollectOptions = {}): Dash
 			start: typeof n.start_local === "string" ? n.start_local : null,
 			end: typeof n.end_local === "string" ? n.end_local : null,
 			sleepH: num(n.sleep_h),
-			deepH: num(n.deep_h),
-			remH: num(n.rem_h),
-			lightH: num(n.light_h),
-			awakeH: num(n.awake_h),
-			score: num(n.score),
-			sleepAvg7: on(recovery.sleepAvg7, day),
 			hrv: num(h?.last_night_avg_ms),
 			hrvWeekly: num(h?.weekly_avg_ms),
 			hrvStatus: typeof h?.status === "string" ? h.status : null,
@@ -400,6 +408,7 @@ export function collectDashboard(db: DatabaseSync, o: CollectOptions = {}): Dash
 		lastGoodSync: fresh.lastGoodRun ?? null,
 		warning: fresh.warning ?? null,
 		night,
+		sleepRegime: collectSleepRegime(db, { today, now: wallNow(timeZone, now), goals: o.wakeGoals?.goals ?? [], badGoalLines: o.wakeGoals?.bad ?? 0 }),
 		week,
 		plans: { state: "off", note: "не запрашивались", items: [] },
 		recovery,
@@ -653,13 +662,8 @@ function nightCards(d: DashboardData): string {
 		card(
 			"Сон",
 			n.sleepH === null ? "нет данных" : hm(n.sleepH),
-			[
-				n.start && n.end ? `${n.start.slice(11, 16)} – ${n.end.slice(11, 16)}` : "",
-				n.score !== null ? `оценка ${ru(n.score)} из 100` : "",
-				n.deepH !== null && n.remH !== null && n.lightH !== null ? `глубокий ${hm(n.deepH)}, REM ${hm(n.remH)}, лёгкий ${hm(n.lightH)}` : "",
-				n.sleepAvg7 !== null ? `в среднем за 7 дней ${hm(n.sleepAvg7)}` : "",
-				late,
-			],
+			// How long and when, nothing else: no score, no stages.
+			[n.start && n.end ? `${n.start.slice(11, 16)} – ${n.end.slice(11, 16)}` : "", late],
 		),
 	);
 	cards.push(
@@ -757,6 +761,57 @@ function eegSection(d: DashboardData): string {
 </section>`;
 }
 
+/** A week as "23–29 ноября 2026", or "30 ноября – 6 декабря 2026" across two months. */
+function weekText(from: string): string {
+	const to = addDays(from, 6);
+	if (from.slice(0, 7) === to.slice(0, 7)) return `${Number(from.slice(8))}–${dayText(to)} ${to.slice(0, 4)}`;
+	if (from.slice(0, 4) === to.slice(0, 4)) return `${dayText(from)} – ${dayText(to)} ${to.slice(0, 4)}`;
+	return `${dayText(from)} ${from.slice(0, 4)} – ${dayText(to)} ${to.slice(0, 4)}`;
+}
+
+function sleepWeeks(weeks: SleepWeek[]): string {
+	if (!weeks.length) return "";
+	const t = (m: number | null) => (m === null ? "—" : clockText(m));
+	const head = ["Неделя", "Дней с записью", "Засыпание, медиана", "Подъём, медиана", "Самый ранний подъём", "Самый поздний подъём", "Дней с дневным сном больше 30 мин", "Ночей короче 6 ч"];
+	const body = weeks
+		.map((w) => `<tr data-end="${addDays(w.from, 6)}"><td>${esc(weekText(w.from))}</td><td>${w.days}</td><td>${t(w.onsetMedian)}</td><td>${t(w.wakeMedian)}</td><td>${t(w.wakeEarliest)}</td><td>${t(w.wakeLatest)}</td><td>${w.napDays}</td><td>${w.shortNights}</td></tr>`)
+		.join("");
+	return `<h3>По неделям</h3><div class="table-wrap weeks"><table><thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function sleepSection(d: DashboardData): string {
+	const r = d.sleepRegime;
+	const head = `<section class="block" data-block="sleep">\n<div class="head"><h2>Режим сна</h2>${ranges("90")}</div>\n`;
+	if (!r.episodes.length) return `${head}<p class="empty">Сна в архиве нет.</p>\n</section>`;
+	let goal = "";
+	const inForce = [...r.goals].reverse().find((g) => g.from <= d.today);
+	if (inForce) {
+		const deadline = clockText(goalMinutes(inForce.time) + GRACE);
+		const wake = r.days.find((x) => x.day === d.today)?.wake;
+		const at = wake !== null && wake !== undefined ? ` в ${clockText(wake)}` : "";
+		const today =
+			r.todayState === "counted"
+				? `сегодня подъём${at}, засчитан`
+				: r.todayState === "missed"
+					? at
+						? `сегодня подъём${at}, не засчитан`
+						: `сегодня ночной сон начался после ${inForce.time}, не засчитан`
+					: "сегодня ещё не ясно: ночного сна в архиве пока нет";
+		goal = `<div class="cards">${card("Подъём к цели подряд", `${r.streak} ${plural(r.streak, "день", "дня", "дней")}`, [`цель ${inForce.time}, засчитывается до ${deadline}`, today])}</div>`;
+	} else if (r.goals.length) {
+		goal = `<div class="cards">${card("Подъём к цели подряд", "—", [`цель ${r.goals[0]!.time} действует с ${dayText(r.goals[0]!.from)}`])}</div>`;
+	} else {
+		goal = `<p class="muted">Цель подъёма не задана: строка «ГГГГ-ММ-ДД ЧЧ:ММ» в data/wake-goals.</p>`;
+	}
+	const naps = r.napsFrom ? ` Дневной сон это то, что Garmin записал как дневной сон, в архиве он есть с ${dayText(r.napsFrom)} ${r.napsFrom.slice(0, 4)}.` : " Дневного сна в архиве нет.";
+	const bad = r.badGoalLines ? ` Строк в data/wake-goals, которые не удалось прочитать: ${r.badGoalLines}.` : "";
+	return `${head}${goal}
+<h3>Сон по суткам, с 18:00 до 18:00</h3><div class="mount" id="sleep-chart"></div>
+${sleepWeeks(r.weeks)}
+<p class="note">Сутки идут с 18:00 до 18:00 и названы по своему утру. Подъём дня это конец последнего эпизода сна, который начался в эти сутки раньше цели, если среди них есть ночной сон. Он засчитан, если не позже цели плюс ${GRACE} минут. Без ночного сна до цели подъёма нет: день не засчитан, прерывает счёт и не входит в медианы. Сегодняшний день не прерывает счёт, пока в архиве нет его ночи. До первой цели подъём находится по её времени, но не засчитывается. Засыпание это начало ночного сна, короткая ночь считается по времени сна за ночь.${naps}${bad}</p>
+</section>`;
+}
+
 function yearTable(d: DashboardData): string {
 	const ys = d.volume.years;
 	if (!ys.length) return "";
@@ -826,6 +881,9 @@ h3 { font-size: 14px; margin: 14px 0 4px; color: var(--muted); font-weight: 600;
 .tip-row .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
 .empty { color: var(--muted); font-style: italic; }
 .table-wrap { overflow-x: auto; margin-top: 12px; }
+.table-wrap.weeks { max-height: 380px; overflow-y: auto; margin-top: 4px; }
+.weeks th { position: sticky; top: 0; background: var(--card); white-space: normal; vertical-align: bottom; min-width: 92px; }
+.weeks th:first-child { min-width: 0; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
 th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th:first-child, td:first-child { text-align: left; }
@@ -880,6 +938,7 @@ ${nightCards(d)}
 <h3>План на 7 дней из intervals.icu</h3>
 ${planList(d)}
 </section>
+${sleepSection(d)}
 <section class="block" data-block="garmin">
 <div class="head"><h2>Показатели Garmin</h2>${ranges("all")}</div>
 ${garminNow(d)}

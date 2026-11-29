@@ -462,13 +462,136 @@
 		);
 	}
 
+	// ---- sleep by day, from 18:00 to 18:00
+
+	/** "YYYY-MM-DD HH:MM" on the watch's clock as minutes since 1970, read as UTC. */
+	const wallMin = (t) => Date.UTC(+t.slice(0, 4), +t.slice(5, 7) - 1, +t.slice(8, 10), +t.slice(11, 13), +t.slice(14, 16)) / 60000;
+	/** The day a minute belongs to: day n runs from 18:00 of day n - 1 to 18:00 of day n. */
+	const dayOfMin = (t) => Math.floor((t + 360) / 1440);
+	/** Minutes from 18:00 the day before as the time of day. */
+	const clock = (v) => {
+		const t = (((1080 + Math.round(v)) % 1440) + 1440) % 1440;
+		return `${pad2(Math.floor(t / 60))}:${pad2(t % 60)}`;
+	};
+	/** "HH:MM" as minutes from 18:00 the day before. */
+	const goalMin = (time) => (((+time.slice(0, 2) * 60 + +time.slice(3, 5) - 1080) % 1440) + 1440) % 1440;
+
+	/**
+	 * One column per day, 18:00 at the top and 18:00 again at the bottom; each stretch of sleep is a
+	 * bar from falling asleep to waking up, daytime naps lighter. The goal is a line across the days it holds.
+	 */
+	function sleepChart(mount, o) {
+		mount.textContent = "";
+		const width = Math.max(280, Math.floor(mount.clientWidth));
+		const height = 300;
+		const m = { l: 48, r: 10, t: 8, b: 22 };
+		const eps = o.episodes.map((e) => ({ s: wallMin(e.start), e: wallMin(e.end), nap: e.nap, text: `${e.start.slice(11, 16)}–${e.end.slice(11, 16)}` }));
+		const x1 = o.x1;
+		let x0 = o.x0;
+		let firstX = Infinity;
+		for (const e of eps) {
+			const a = dayOfMin(e.s);
+			const b = dayOfMin(e.e - 1);
+			if (b >= x0 && a <= x1) firstX = Math.min(firstX, Math.max(a, x0));
+		}
+		if (!Number.isFinite(firstX)) {
+			html("p", "empty", "За этот период сна в архиве нет.", mount);
+			return;
+		}
+		x0 = Math.min(firstX, x1 - 7);
+		const cols = x1 - x0 + 1;
+		const plotW = width - m.l - m.r;
+		const X = (x) => m.l + ((x - x0) / cols) * plotW;
+		const Y = (v) => m.t + (v / 1440) * (height - m.t - m.b);
+		const root = svg("svg", { viewBox: `0 0 ${width} ${height}`, class: "chart", role: "img", "aria-label": "Сон по суткам с 18:00 до 18:00" }, mount);
+		for (let v = 0; v <= 1440; v += 180) {
+			svg("line", { x1: m.l, x2: width - m.r, y1: Y(v).toFixed(1), y2: Y(v).toFixed(1), class: "grid" }, root);
+			svg("text", { x: m.l - 6, y: (Y(v) + 4).toFixed(1), class: "tick", "text-anchor": "end" }, root).textContent = clock(v);
+		}
+		const colW = plotW / cols;
+		const gap = colW > 4 ? Math.min(1.5, colW * 0.15) : 0;
+		const night = cssVar("--c-main");
+		const nap = cssVar("--c-dots");
+		for (const e of eps) {
+			for (let d = Math.max(dayOfMin(e.s), x0); d <= Math.min(dayOfMin(e.e - 1), x1); d++) {
+				const ws = d * 1440 - 360;
+				const a = Math.max(e.s, ws) - ws;
+				const b = Math.min(e.e, ws + 1440) - ws;
+				svg("rect", { x: (X(d) + gap).toFixed(2), y: Y(a).toFixed(1), width: Math.max(0.6, colW - 2 * gap).toFixed(2), height: Math.max(0.8, Y(b) - Y(a)).toFixed(1), fill: e.nap ? nap : night }, root);
+			}
+		}
+		const goals = o.goals;
+		const goalColor = cssVar("--c-second");
+		let goalDrawn = false;
+		goals.forEach((g, i) => {
+			const a = Math.max(dayNum(g.from), x0);
+			const b = Math.min(i + 1 < goals.length ? dayNum(goals[i + 1].from) - 1 : x1, x1);
+			if (a > b) return;
+			goalDrawn = true;
+			const y = Y(goalMin(g.time)).toFixed(1);
+			svg("line", { x1: X(a).toFixed(1), x2: X(b + 1).toFixed(1), y1: y, y2: y, stroke: goalColor, "stroke-width": 2 }, root);
+		});
+		for (const t of timeTicks(x0, x1, plotW)) {
+			svg("line", { x1: X(t.x).toFixed(1), x2: X(t.x).toFixed(1), y1: height - m.b, y2: height - m.b + 4, class: "axis" }, root);
+			svg("text", { x: X(t.x).toFixed(1), y: height - 5, class: "tick", "text-anchor": anchorAt(X(t.x), t.label, width) }, root).textContent = t.label;
+		}
+		// Hover or touch: the day's stretches of sleep and its wake-up.
+		const info = new Map(o.days.map((d) => [d.day, d]));
+		const marker = svg("rect", { y: m.t, height: height - m.t - m.b, fill: cssVar("--grid"), opacity: 0.6, visibility: "hidden" }, root);
+		root.insertBefore(marker, root.firstChild);
+		const tip = tooltip(mount);
+		const overlay = svg("rect", { x: m.l, y: m.t, width: plotW, height: height - m.t - m.b, fill: "transparent" }, root);
+		const move = (ev) => {
+			const box = root.getBoundingClientRect();
+			const px = ((ev.clientX - box.left) / box.width) * width;
+			const d = Math.floor(x0 + ((px - m.l) / plotW) * cols);
+			const ws = d * 1440 - 360;
+			const rows = eps.filter((e) => e.e > ws && e.s < ws + 1440).map((e) => [e.nap ? "дневной сон" : "ночь", e.text, e.nap ? nap : night]);
+			const day = info.get(dayOf(d));
+			if (day && day.wake !== null) rows.push([`подъём ${clock(day.wake)}${day.counted === true ? ", засчитан" : day.counted === false ? ", не засчитан" : ""}`, "", "transparent"]);
+			else if (day && day.counted === false) rows.push(["ночного сна до цели нет, не засчитан", "", "transparent"]);
+			if (!rows.length) {
+				tip.hide();
+				marker.setAttribute("visibility", "hidden");
+				return;
+			}
+			marker.setAttribute("x", X(d).toFixed(2));
+			marker.setAttribute("width", colW.toFixed(2));
+			marker.setAttribute("visibility", "visible");
+			tip.show(X(d) + colW / 2, width, fmtDay.format(new Date(d * DAY)), rows);
+		};
+		overlay.addEventListener("pointermove", move);
+		overlay.addEventListener("pointerdown", move);
+		overlay.addEventListener(
+			"pointerleave",
+			unlessTouch(() => {
+				tip.hide();
+				marker.setAttribute("visibility", "hidden");
+			}),
+		);
+		const items = [{ label: "ночной сон", color: night }];
+		if (eps.some((e) => e.nap)) items.push({ label: "дневной сон", color: nap });
+		if (goalDrawn) items.push({ label: "цель подъёма", color: goalColor });
+		legend(mount, items);
+	}
+
 	// ---- the blocks and their periods
 
 	const SPORT_LABELS = { running: "бег", cycling: "велосипед", walking_hiking: "ходьба и походы", swimming: "плавание", gym: "зал", mind_body: "йога и растяжка", other: "другое" };
 	const SPORT_COLORS = { running: "--c-run", cycling: "--c-ride", walking_hiking: "--c-walk", swimming: "--c-swim", gym: "--c-gym", mind_body: "--c-mind", other: "--c-other" };
-	const range = { garmin: "all", recovery: "365", volume: "all" };
+	const range = { sleep: "90", garmin: "all", recovery: "365", volume: "all" };
 	const startOf = (r) => (r === "all" ? -Infinity : today - Number(r) + 1);
 	const byId = (id) => document.getElementById(id);
+
+	function drawSleep() {
+		const mount = byId("sleep-chart");
+		const r = D.sleepRegime;
+		if (!mount || !r) return;
+		const x0 = startOf(range.sleep);
+		sleepChart(mount, { episodes: r.episodes, days: r.days, goals: r.goals, x0: Number.isFinite(x0) ? x0 : -1e9, x1: today });
+		// The weeks of the table follow the period too: a week shows while its Sunday is in it.
+		for (const row of document.querySelectorAll('section[data-block="sleep"] tr[data-end]')) row.hidden = Number.isFinite(x0) && dayNum(row.getAttribute("data-end")) < x0;
+	}
 
 	function drawGarmin() {
 		const x0 = startOf(range.garmin);
@@ -568,7 +691,7 @@
 		});
 	}
 
-	const draw = { garmin: drawGarmin, recovery: drawRecovery, volume: drawVolume, eeg: drawEeg };
+	const draw = { sleep: drawSleep, garmin: drawGarmin, recovery: drawRecovery, volume: drawVolume, eeg: drawEeg };
 
 	for (const section of document.querySelectorAll("section[data-block]")) {
 		const block = section.getAttribute("data-block");
