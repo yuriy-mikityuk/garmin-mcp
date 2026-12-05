@@ -78,7 +78,10 @@ export interface DashboardData {
 	generatedAt: string;
 	today: string;
 	timeZone: string | null;
+	/** The last complete sync that did its job. */
 	lastGoodSync: string | null;
+	/** The last sync of any kind that did its job: the hourly ones limited with --only included. */
+	lastFineSync: string | null;
 	warning: string | null;
 	night: Night | null;
 	/** When the owner slept, against the wake-up goal (src/sleep-regime.ts). */
@@ -406,6 +409,7 @@ export function collectDashboard(db: DatabaseSync, o: CollectOptions = {}): Dash
 		today,
 		timeZone,
 		lastGoodSync: fresh.lastGoodRun ?? null,
+		lastFineSync: fresh.lastFineRun ?? null,
 		warning: fresh.warning ?? null,
 		night,
 		sleepRegime: collectSleepRegime(db, { today, now: wallNow(timeZone, now), goals: o.wakeGoals?.goals ?? [], badGoalLines: o.wakeGoals?.bad ?? 0 }),
@@ -908,7 +912,12 @@ export function renderDashboard(d: DashboardData): string {
 		}
 	})();
 	const generated = clock.format(new Date(d.generatedAt));
-	const synced = d.lastGoodSync ? clock.format(new Date(d.lastGoodSync)) : null;
+	// The hourly sync brings the night and the workouts; the complete one, the rest. When they are
+	// different runs the header names both.
+	const at = (iso: string | null) => (iso ? clock.format(new Date(iso)) : null);
+	const good = at(d.lastGoodSync);
+	const fine = d.lastFineSync && d.lastFineSync !== d.lastGoodSync ? at(d.lastFineSync) : null;
+	const synced = fine ? `данные обновлены ${fine}${good ? `, полная синхронизация ${good}` : ""}` : good ? `последняя удачная синхронизация ${good}` : null;
 	// "<" never reaches the page as itself inside the JSON, so no text in the data can end the script element.
 	const json = JSON.stringify(d).replace(/</g, "\\u003c");
 	const exportNote = d.garmin.exportThrough
@@ -928,7 +937,7 @@ export function renderDashboard(d: DashboardData): string {
 <body>
 <header>
 <h1>Сводка по данным Garmin</h1>
-<div class="muted">Собрано ${esc(generated)}${synced ? `, последняя удачная синхронизация ${esc(synced)}` : ""}.</div>
+<div class="muted">Собрано ${esc(generated)}${synced ? `, ${esc(synced)}` : ""}.</div>
 ${d.warning ? `<div class="warning">${esc(d.warning)}</div>` : ""}
 </header>
 <main>

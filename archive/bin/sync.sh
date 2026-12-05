@@ -2,6 +2,8 @@
 # Entry point for the daily run (launchd); also fine by hand when the output should go to the log:
 #   archive/bin/sync.sh                the daily sync, up to 400 requests
 #   archive/bin/sync.sh --budget 950   a bigger catch-up (950 in one run is the most that was tried)
+#   archive/bin/sync.sh --once-a-day   what launchd runs, at 11:30, 15:30 and at login: nothing to do
+#                                      once a complete sync has gone well today
 # Do not use the garmin MCP tools heavily while it runs: they share the same key.
 #
 # Finds a Node that can run the archive, runs the sync with the key from the

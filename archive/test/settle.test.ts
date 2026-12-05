@@ -1173,13 +1173,13 @@ describe("freshness: a run limited to some steps says nothing about the archive 
 		assert.equal(f.lastRunProblem, undefined, "and the limited runs are no problem to report");
 	});
 
-	it("a limited run that failed still shows its problem, and a limited run that goes well after it does not clear it", async () => {
+	it("a limited run that failed shows its problem until the good runs after it have, between them, run every step it was limited to", async () => {
 		const t = setup();
 		smallAccount(t.fake);
 		const good = await t.run();
 		breakSleep(t);
 		t.clock.t += HOUR;
-		assert.deepEqual((await t.run({ only: ["sleep"] })).failedSteps, ["sleep"]);
+		assert.deepEqual((await t.run({ only: ["sleep", "activity_list"] })).failedSteps, ["sleep"]);
 		const warned = {
 			warning: `WARNING: the archive may be out of date: last good sync ${good.finishedAt.slice(0, 16).replace("T", " ")} UTC (0 days ago); the newest run: these steps failed: sleep.`,
 			problem: "these steps failed: sleep",
@@ -1190,11 +1190,35 @@ describe("freshness: a run limited to some steps says nothing about the archive 
 		mend(t);
 		t.clock.t += HOUR;
 		assert.deepEqual((await t.run({ only: ["sleep"] })).failedSteps, []);
-		assert.deepEqual(seen(fresh(t)), { ...warned, warning: warned.warning.replace("the newest run", "the last run before those limited with --only (a complete sync clears this)") }, "left out, so the failed one is still the one that counts, and the warning says which run it means");
+		assert.deepEqual(seen(fresh(t)), { ...warned, warning: warned.warning.replace("the newest run", "the last run before those limited with --only (a complete sync clears this)") }, "one of its two steps run again is not enough: the failed one still counts");
 
+		// The other step, in a run of its own: between them the two have run both, and its trouble is over.
+		t.clock.t += HOUR;
+		const last = await t.run({ only: ["activity_list"] });
+		assert.deepEqual(seen(fresh(t)), { warning: undefined, problem: undefined, lastGood: good.finishedAt }, "the last good complete sync is still the one that counts for the age");
+		assert.equal(fresh(t).lastFineRun, last.finishedAt, "the last good run of any kind is the limited one");
+	});
+
+	it("a limited run that failed is mended at once by a complete run that goes well; a complete run that failed is not mended by limited ones", async () => {
+		const t = setup();
+		smallAccount(t.fake);
+		await t.run();
+		breakSleep(t);
+		t.clock.t += HOUR;
+		assert.deepEqual((await t.run({ only: ["sleep"] })).failedSteps, ["sleep"]);
+		mend(t);
 		t.clock.t += HOUR;
 		const complete = await t.run();
 		assert.deepEqual(seen(fresh(t)), { warning: undefined, problem: undefined, lastGood: complete.finishedAt });
+		assert.equal(fresh(t).lastFineRun, complete.finishedAt);
+
+		breakSleep(t);
+		t.clock.t += HOUR;
+		assert.deepEqual((await t.run()).failedSteps, ["sleep"]);
+		mend(t);
+		t.clock.t += HOUR;
+		await t.run({ only: ["sleep"] });
+		assert.equal(fresh(t).lastRunProblem, "these steps failed: sleep", "the complete run's other steps were never run again");
 	});
 
 	it("a limited run Garmin refused the key for shows like any other run that was refused", async () => {

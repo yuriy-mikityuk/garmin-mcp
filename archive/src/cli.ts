@@ -17,7 +17,7 @@ import { collectDashboard, fetchPlans, readEeg, readExclusions, renderDashboard 
 import { readWakeGoals } from "./sleep-regime.ts";
 import { type Group, IcuStop, runUpload } from "./intervals-upload.ts";
 import { ALL_STEPS } from "./datasets.ts";
-import { DB_FILE, freshness, getMeta, insideFence, openArchive, viewsOf } from "./db.ts";
+import { DB_FILE, freshness, getMeta, goodCompleteRunOn, insideFence, openArchive, viewsOf } from "./db.ts";
 import { type ImportSummary, runImport } from "./imports.ts";
 import type { GarminLike } from "./pacer.ts";
 import { notGivenCounts, pendingCounts, type RunSummary, runSync } from "./sync.ts";
@@ -27,7 +27,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DATA = resolve(HERE, "..", "data");
 
 const USAGE = `usage (through bin/archive, which finds a Node new enough to run this):
-  bin/archive sync   [--budget N] [--interval-ms N] [--only step,step] [--history-start YYYY-MM-DD|auto] [--wait SECONDS]
+  bin/archive sync   [--budget N] [--interval-ms N] [--only step,step] [--history-start YYYY-MM-DD|auto] [--wait SECONDS] [--once-a-day]
   bin/archive status
   bin/archive schema
   bin/archive query "<one SELECT statement>" [--max-rows N] [--full]
@@ -44,7 +44,7 @@ steps: ${ALL_STEPS.join(", ")}`;
 
 /** Options that take a value, and switches that do not. Anything else is refused. */
 const VALUE_OPTIONS = ["data", "wait", "budget", "interval-ms", "only", "history-start", "max-rows", "skip", "source", "limit", "keys", "except"];
-const SWITCHES = ["full", "go", "offline", "open"];
+const SWITCHES = ["full", "go", "offline", "open", "once-a-day"];
 
 /**
  * Splits the command line into options and the rest. Both `--name value` and `--name=value` work.
@@ -222,6 +222,11 @@ async function sync(flags: Record<string, string>, dataDir: string): Promise<num
 	// --wait N (the daily job): a short run that holds the lock (the hourly one, both started at once
 	// after a wake) is waited for, up to N seconds, instead of the day's run being given up.
 	const wait = positiveInt(flags.wait, "wait") ?? 0;
+	// --once-a-day (the daily job, started at more than one time of day and at login): nothing to do
+	// once a complete run has done its job today, so a morning run that failed is tried again later
+	// and one that went well is not repeated.
+	const onceADay = flags["once-a-day"] !== undefined && flags["once-a-day"] !== "false";
+	if (onceADay && only) throw new Error("--once-a-day is for the complete daily sync: it does not go with --only");
 
 	mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 	const lock = join(dataDir, "sync.lock");
@@ -231,6 +236,26 @@ async function sync(flags: Record<string, string>, dataDir: string): Promise<num
 		return 0;
 	}
 	const release = () => releaseLock(lock, mine);
+	// Asked under the lock: a run that was still going when this one started has finished by now.
+	if (onceADay && existsSync(join(dataDir, DB_FILE))) {
+		let done: number | undefined;
+		try {
+			const ro = openArchive(dataDir, { readOnly: true });
+			try {
+				done = goodCompleteRunOn(ro, todayIn(getMeta(ro, "time_zone"), new Date()));
+			} finally {
+				ro.close();
+			}
+		} catch (err) {
+			release();
+			throw err;
+		}
+		if (done !== undefined) {
+			release();
+			console.log(`${stamp()} run ${done} already did today's complete sync; nothing to do`);
+			return 0;
+		}
+	}
 	let openDb: ReturnType<typeof openArchive> | undefined;
 	const onSignal = (sig: NodeJS.Signals) => {
 		// Signals arrive between requests, never inside a transaction: closing here is safe and

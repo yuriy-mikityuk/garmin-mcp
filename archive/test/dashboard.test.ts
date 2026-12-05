@@ -346,6 +346,7 @@ describe("collectDashboard: today and last night", () => {
 		assert.equal(d.timeZone, "Asia/Tashkent");
 		assert.equal(d.generatedAt, "2026-11-29T04:00:00.000Z");
 		assert.equal(d.lastGoodSync, "2026-11-29T01:00:00.000Z");
+		assert.equal(d.lastFineSync, "2026-11-29T01:00:00.000Z", "the same run: the header names it once");
 		assert.equal(d.warning, null);
 		assert.deepEqual(d.plans, { state: "off", note: "не запрашивались", items: [] }, "the plans are filled in later");
 		assert.deepEqual(d.night, {
@@ -1419,6 +1420,7 @@ function sample(): DashboardData {
 		today: "2026-11-29",
 		timeZone: "Asia/Tashkent",
 		lastGoodSync: "2026-11-29T01:00:00.000Z",
+		lastFineSync: "2026-11-29T01:00:00.000Z",
 		warning: null,
 		night: {
 			day: "2026-11-29",
@@ -1495,6 +1497,7 @@ function bare(): DashboardData {
 		today: "2026-11-29",
 		timeZone: "Asia/Tashkent",
 		lastGoodSync: null,
+		lastFineSync: null,
 		warning: "The archive has never been synced.",
 		night: null,
 		sleepRegime: { episodes: [], goals: [], badGoalLines: 0, days: [], weeks: [], streak: 0, todayState: "none", napsFrom: null },
@@ -1592,6 +1595,27 @@ describe("renderDashboard", () => {
 		assert.ok(page.includes('<p class="now">Записей 2 (__proto__ 1, constructor 1), всего 30 мин. Последняя 28 ноября.</p>'));
 		assert.ok(page.includes('<span class="plan-name">constructor</span> <span class="muted">20 мин</span></li><li><span class="plan-day">пт, 27 ноября 21:00</span> <span class="plan-name">__proto__</span>'));
 		assert.doesNotMatch(page, /native code|\[object Object\]/);
+	});
+
+	it("the header names the last good sync of any kind and the last complete one when they are different runs", () => {
+		const d = sample();
+		d.lastFineSync = "2026-11-29T03:05:00.000Z";
+		assert.ok(renderDashboard(d).includes('<div class="muted">Собрано 29 ноября в 09:00, данные обновлены 29 ноября в 08:05, полная синхронизация 29 ноября в 06:00.</div>'));
+		d.lastGoodSync = null;
+		assert.ok(renderDashboard(d).includes('<div class="muted">Собрано 29 ноября в 09:00, данные обновлены 29 ноября в 08:05.</div>'));
+	});
+
+	it("lastFineSync comes from the last good run of any kind, an hourly one limited with --only included; an hourly run that failed and was mended by one after it is no warning", () => {
+		const b = bench();
+		b.run("2026-11-28T06:30:00.000Z", "2026-11-28T06:40:00.000Z");
+		const limited = (at: string, failedSteps: string[]) =>
+			b.db.prepare("INSERT INTO run (started_at, finished_at, requests, errors, summary_json) VALUES (?, ?, 14, ?, ?)").run(at, at.replace(":00.000Z", ":30.000Z"), failedSteps.length, JSON.stringify({ only: ["sleep", "daily_summary"], failedSteps }));
+		limited("2026-11-29T02:05:00.000Z", ["sleep"]);
+		assert.match(b.collect(NOW).warning ?? "", /these steps failed: sleep/);
+		limited("2026-11-29T03:05:00.000Z", []);
+		const d = b.collect(NOW);
+		assert.deepEqual([d.lastGoodSync, d.lastFineSync, d.warning], ["2026-11-28T06:40:00.000Z", "2026-11-29T03:05:30.000Z", null]);
+		assert.ok(renderDashboard(d).includes("данные обновлены 29 ноября в 08:05, полная синхронизация 28 ноября в 11:40."));
 	});
 
 	it("a time under an hour is minutes alone; from an hour on, hours and minutes", () => {

@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Runs the Garmin archive sync once a day, at 11:30. @ARCHIVE@ is the archive/ folder, @HOME@ the
+  Runs the Garmin archive sync once a day: at 11:30, again at 15:30 if that one did not go well, and
+  at login if neither has gone well yet today (the Mac was off at 11:30, say). --once-a-day makes
+  the later starts do nothing after a good run. @ARCHIVE@ is the archive/ folder, @HOME@ the
   home folder. Install, from archive/:
     sed -e "s|@ARCHIVE@|$PWD|g" -e "s|@HOME@|$HOME|g" launchd/garmin-archive.plist.template > ~/Library/LaunchAgents/local.garmin-archive.plist
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.garmin-archive.plist
   Remove:
     launchctl bootout gui/$(id -u)/local.garmin-archive
     rm ~/Library/LaunchAgents/local.garmin-archive.plist
-  If the Mac is asleep at the set time, launchd runs the job when it wakes.
+  If the Mac is asleep at a set time, launchd runs the job when it wakes (once, for all the times it
+  missed); when it is off, it does not, and the start at login takes their place.
   A failed run shows a notification, which a Focus mode (Do Not Disturb) hides:
   "bin/archive status" says the same and does not depend on it.
   The job's own output goes to archive/data/logs/sync.log; the file below only
@@ -23,18 +26,27 @@
 	<array>
 		<string>/bin/sh</string>
 		<string>@ARCHIVE@/bin/sync.sh</string>
+		<string>--once-a-day</string>
 	</array>
 	<key>WorkingDirectory</key>
 	<string>@ARCHIVE@</string>
 	<key>StartCalendarInterval</key>
-	<dict>
-		<key>Hour</key>
-		<integer>11</integer>
-		<key>Minute</key>
-		<integer>30</integer>
-	</dict>
+	<array>
+		<dict>
+			<key>Hour</key>
+			<integer>11</integer>
+			<key>Minute</key>
+			<integer>30</integer>
+		</dict>
+		<dict>
+			<key>Hour</key>
+			<integer>15</integer>
+			<key>Minute</key>
+			<integer>30</integer>
+		</dict>
+	</array>
 	<key>RunAtLoad</key>
-	<false/>
+	<true/>
 	<key>ProcessType</key>
 	<string>Background</string>
 	<key>StandardOutPath</key>

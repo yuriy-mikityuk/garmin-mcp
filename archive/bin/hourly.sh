@@ -42,10 +42,11 @@ if [ "$online" = no ]; then
 elif [ ! -r "$ENV_FILE" ]; then
 	echo "$(date '+%F %T') $ENV_FILE is missing or unreadable; no sync" >>"$LOG"
 else
-	# Only what a new night or workout brings; the backlog is the daily run's. A run limited with --only
-	# is not a complete sync, so the page's "out of date" warning still rests on the daily run.
+	# Only what a new night or workout brings, and the morning's Body Battery (daily_extra); the backlog
+	# is the daily run's. A run limited with --only is not a complete sync: the page's "out of date"
+	# warning rests on the daily run, though a later good hourly run mends an hourly run that failed.
 	/usr/bin/caffeinate -i "$NODE" --env-file="$ENV_FILE" --experimental-strip-types --no-warnings "$ROOT/src/cli.ts" sync --budget 40 \
-		--only activity_list,daily_summary,sleep,hrv_summary,vo2max,body_battery,activity_files,activity_details >>"$LOG" 2>&1 || {
+		--only activity_list,daily_summary,sleep,hrv_summary,vo2max,body_battery,daily_extra,activity_files,activity_details >>"$LOG" 2>&1 || {
 		code=$?
 		echo "$(date '+%F %T') sync ended with exit code $code" >>"$LOG"
 	}

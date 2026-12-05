@@ -26,7 +26,7 @@ const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const FAKE_NETWORK = fileURLToPath(new URL("./fake-network.ts", import.meta.url));
 const HOST = "personal.connectapi.garmin.com";
 /** What the hourly sync asks for: what a new night or workout brings, and nothing of the backlog. */
-const ONLY = "activity_list,daily_summary,sleep,hrv_summary,vo2max,body_battery,activity_files,activity_details";
+const ONLY = "activity_list,daily_summary,sleep,hrv_summary,vo2max,body_battery,daily_extra,activity_files,activity_details";
 /** The made-up upload account of these tests (example.org is kept for examples). */
 const TARGET = "health-upload@example.org";
 /** What publish-dashboard.sh gives ssh between the key and -T, always. */

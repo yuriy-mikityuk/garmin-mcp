@@ -305,7 +305,7 @@ describe("sync through the command line: flags and interrupts", () => {
 		assert.doesNotMatch(t.cli(["status"]).all, /WARNING/, "a complete good run clears it");
 	});
 
-	it("a run with --only that fails counts like any failed run: status warns after it, until a complete run goes well", () => {
+	it("a run with --only that fails counts like any failed run: status warns after it, until its steps have gone well again", () => {
 		const t = archive();
 		assert.equal(t.sync().code, 0);
 		const failed = t.sync("broken-endpoint", "--only", "hrv_summary");
@@ -313,11 +313,36 @@ describe("sync through the command line: flags and interrupts", () => {
 		assert.deepEqual(failed.steps, ["hrv_summary"]);
 		assert.match(t.cli(["status"]).out, /^WARNING: .*last good sync .*; the newest run: these steps failed: hrv_summary\.$/m);
 
-		// The same step alone, going well, says nothing about the rest: the warning is the failed run's still.
-		assert.equal(t.sync("healthy", "--only", "hrv_summary").code, 0);
+		// A run of another step does not mend it; the same step, going well, does: it was the whole of that run.
+		assert.equal(t.sync("healthy", "--only", "sleep").code, 0);
 		assert.match(t.cli(["status"]).out, /^WARNING: .*; the last run before those limited with --only \(a complete sync clears this\): these steps failed: hrv_summary\.$/m);
-		assert.equal(t.sync().code, 0);
+		assert.equal(t.sync("healthy", "--only", "hrv_summary").code, 0);
 		assert.doesNotMatch(t.cli(["status"]).all, /WARNING/);
+	});
+
+	it("--once-a-day does nothing once a complete run has done its job today, and runs when there was none: none at all, only a limited one, or one that failed", () => {
+		const fresh = archive();
+		assert.match(fresh.sync("healthy", "--once-a-day").out, /run 1: today/, "an archive that does not exist yet");
+		const again = fresh.sync("healthy", "--once-a-day");
+		assert.equal(again.code, 0, again.all);
+		assert.match(again.out, /run 1 already did today's complete sync; nothing to do/);
+		assert.deepEqual(fresh.query("SELECT count(*) AS n FROM run"), [{ n: 1 }], "and no run row for it");
+		assert.ok(!existsSync(fresh.lock), "the lock is released");
+		assert.match(fresh.sync().out, /run 2: today/, "without the switch a run is a run");
+
+		const limited = archive();
+		assert.equal(limited.sync("healthy", "--only", "activity_list").code, 0);
+		assert.match(limited.sync("healthy", "--once-a-day").out, /run 2: today/, "a limited run is not today's complete sync");
+
+		const failed = archive();
+		assert.equal(failed.sync("broken-endpoint", "--once-a-day").code, 1);
+		const retry = failed.sync("healthy", "--once-a-day");
+		assert.equal(retry.code, 0, retry.all);
+		assert.match(retry.out, /run 2: today/, "the morning's failed run is tried again");
+
+		const both = failed.sync("healthy", "--once-a-day", "--only", "sleep");
+		assert.equal(both.code, 1);
+		assert.match(both.err, /--once-a-day is for the complete daily sync: it does not go with --only/);
 	});
 
 	it("--history-start pins the first day, an ordinary run keeps the pin, and auto lifts it", () => {

@@ -403,8 +403,10 @@ export function viewsOf(db: DatabaseSync): string[] {
 }
 
 export interface Freshness {
-	/** When the last run that did its job finished, UTC ISO-8601. */
+	/** When the last complete run that did its job finished, UTC ISO-8601. */
 	lastGoodRun?: string;
+	/** When the last run of any kind that did its job finished, one limited with --only included. */
+	lastFineRun?: string;
 	hoursSinceGoodRun?: number;
 	/** Why the newest run was not a good one, if it wasn't. */
 	lastRunProblem?: string;
@@ -421,38 +423,85 @@ export interface Freshness {
  * `syncRunning`: a sync holds the lock right now, so its unfinished run row is work in progress,
  * not a run that died.
  */
-export function freshness(db: DatabaseSync, now: Date = new Date(), staleAfterHours = 36, syncRunning = false): Freshness {
-	// One row per run and a run a day: reading them all stays cheap for decades.
-	const runs = db.prepare("SELECT started_at, finished_at, stopped_reason, summary_json FROM run ORDER BY id DESC").all() as {
-		started_at: string;
-		finished_at: string | null;
-		stopped_reason: string | null;
-		summary_json: string | null;
-	}[];
-	if (syncRunning && runs.length && !runs[0]!.finished_at) runs.shift();
-	const summaryOf = (r: (typeof runs)[number]) => JSON.parse(r.summary_json ?? "{}") as { failedSteps?: string[]; only?: string[] | null };
-	const problemOf = (r: (typeof runs)[number]): string | undefined => {
-		if (!r.finished_at) return "did not finish";
-		if (r.stopped_reason === "auth") return "Garmin refused the API key";
-		if (r.stopped_reason === "rate_limited") return "Garmin throttled the key (HTTP 429)";
-		if (r.stopped_reason === "too_many_failures") return "requests kept failing";
+interface RunRow {
+	id: number;
+	started_at: string;
+	finished_at: string | null;
+	stopped_reason: string | null;
+	summary_json: string | null;
+}
+
+/** The runs, newest first. One row per run and a few runs an hour: reading them all stays cheap for years. */
+const runRows = (db: DatabaseSync) => db.prepare("SELECT id, started_at, finished_at, stopped_reason, summary_json FROM run ORDER BY id DESC").all() as unknown as RunRow[];
+const summaryOf = (r: RunRow) => JSON.parse(r.summary_json ?? "{}") as { failedSteps?: string[]; only?: string[] | null; today?: string };
+
+/** Why a run did not do its job, or nothing when it did: the runs that end with exit code 0. */
+function problemOf(r: RunRow): string | undefined {
+	if (!r.finished_at) return "did not finish";
+	if (r.stopped_reason === "auth") return "Garmin refused the API key";
+	if (r.stopped_reason === "rate_limited") return "Garmin throttled the key (HTTP 429)";
+	if (r.stopped_reason === "too_many_failures") return "requests kept failing";
+	try {
+		const failed = summaryOf(r).failedSteps ?? [];
+		if (failed.length) return `these steps failed: ${failed.join(", ")}`;
+	} catch {
+		return "its summary is unreadable";
+	}
+	return undefined;
+}
+
+/**
+ * The complete run (not limited with --only) that did its job on `today`, the day as the run
+ * itself counted it, if there was one: the daily job runs again only when there was none.
+ */
+export function goodCompleteRunOn(db: DatabaseSync, today: string): number | undefined {
+	for (const r of runRows(db)) {
+		let s: ReturnType<typeof summaryOf>;
 		try {
-			const failed = summaryOf(r).failedSteps ?? [];
-			if (failed.length) return `these steps failed: ${failed.join(", ")}`;
+			s = summaryOf(r);
 		} catch {
-			return "its summary is unreadable";
+			continue;
 		}
-		return undefined;
+		if (s.today === today && !Array.isArray(s.only) && !problemOf(r)) return r.id;
+	}
+	return undefined;
+}
+
+export function freshness(db: DatabaseSync, now: Date = new Date(), staleAfterHours = 36, syncRunning = false): Freshness {
+	const runs = runRows(db);
+	if (syncRunning && runs.length && !runs[0]!.finished_at) runs.shift();
+	const onlyOf = (r: (typeof runs)[number]): string[] | null => {
+		try {
+			const only = summaryOf(r).only;
+			return Array.isArray(only) ? only : null;
+		} catch {
+			return null;
+		}
 	};
+	const fine = runs.find((r) => !problemOf(r));
 	// A run limited with --only that went well says nothing about the archive as a whole: it is
-	// neither the good sync the warning waits for, nor a reason to warn. Its failures still count.
-	const partialAndFine = (r: (typeof runs)[number]) => !problemOf(r) && Array.isArray(summaryOf(r).only);
+	// neither the good sync the warning waits for, nor a reason to warn. One that failed counts until
+	// the runs after it that went well have, between them, run every step it was limited to: then
+	// its trouble is over (an hour without the network is no warning for days). A complete run that
+	// failed is cleared only by a complete one that goes well.
+	const covered = new Set<string>();
+	let allCovered = false;
+	const mended = new Set<(typeof runs)[number]>();
+	for (const r of runs) {
+		const only = onlyOf(r);
+		if (!problemOf(r)) {
+			if (only) for (const step of only) covered.add(step);
+			else allCovered = true;
+		} else if (only && (allCovered || only.every((step) => covered.has(step)))) mended.add(r);
+	}
+	const partialAndFine = (r: (typeof runs)[number]) => !problemOf(r) && onlyOf(r) !== null;
 	const everRun = runs.length > 0;
 	const newest = runs[0];
-	for (let i = runs.length - 1; i >= 0; i--) if (partialAndFine(runs[i]!)) runs.splice(i, 1);
+	for (let i = runs.length - 1; i >= 0; i--) if (partialAndFine(runs[i]!) || mended.has(runs[i]!)) runs.splice(i, 1);
 	const out: Freshness = {};
+	if (fine?.finished_at) out.lastFineRun = fine.finished_at;
 	if (!runs.length) {
-		if (everRun) return { warning: "WARNING: the archive has had no complete sync yet, only runs limited with --only." };
+		if (everRun) return { ...out, warning: "WARNING: the archive has had no complete sync yet, only runs limited with --only." };
 		return syncRunning ? {} : { warning: "The archive has never been synced." };
 	}
 	out.lastRunProblem = problemOf(runs[0]!);
